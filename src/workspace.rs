@@ -15,6 +15,7 @@ use crate::document::{
 use crate::encoding::{TextEncoding, Unrepresentable};
 use crate::eol::{EolCounts, LineEnding};
 use crate::legacy;
+use crate::markdown::{self, FolderNote};
 use crate::recovery::{self, JournalEntry, OrphanEntry, RecoveryStore};
 use crate::search::{self, FindOptions};
 
@@ -78,7 +79,7 @@ impl Tab {
         self.dirty
     }
 
-    fn is_pristine_untitled(&self) -> bool {
+    pub fn is_pristine_untitled(&self) -> bool {
         self.path.is_none() && self.text.is_empty() && !self.dirty
     }
 
@@ -194,15 +195,27 @@ pub struct Settings {
     pub word_wrap: bool,
     pub zoom_percent: u32,
     pub status_bar: bool,
+    pub sidebar_open: bool,
+    pub line_numbers: bool,
+    pub markdown_preview: bool,
+    pub restore_session: bool,
+    pub workspace_folder: Option<PathBuf>,
+    pub recent_files: Vec<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::System,
+            theme: ThemeChoice::Dark,
             word_wrap: true,
             zoom_percent: 100,
             status_bar: true,
+            sidebar_open: true,
+            line_numbers: true,
+            markdown_preview: false,
+            restore_session: true,
+            workspace_folder: None,
+            recent_files: Vec::new(),
         }
     }
 }
@@ -210,6 +223,17 @@ impl Default for Settings {
 impl Settings {
     pub const ZOOM_MIN: u32 = 50;
     pub const ZOOM_MAX: u32 = 400;
+    pub const MAX_RECENT_FILES: usize = 12;
+
+    pub fn record_recent(&mut self, path: &Path) {
+        self.recent_files.retain(|existing| existing != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(Self::MAX_RECENT_FILES);
+    }
+
+    pub fn clear_recent(&mut self) {
+        self.recent_files.clear();
+    }
 
     pub fn load(path: &Path) -> Self {
         let Some(value) = std::fs::read(path)
@@ -219,11 +243,36 @@ impl Settings {
             return Self::default();
         };
         let defaults = Self::default();
+        let recent_files = value
+            .get("recent_files")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                let mut out = Vec::new();
+                for item in items.iter().filter_map(|v| v.as_str()) {
+                    if !item.is_empty() {
+                        let p = PathBuf::from(item);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                    if out.len() >= Self::MAX_RECENT_FILES {
+                        break;
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        let workspace_folder = value
+            .get("workspace_folder")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         Self {
             theme: match value.get("theme").and_then(|v| v.as_str()) {
                 Some("light") => ThemeChoice::Light,
                 Some("dark") => ThemeChoice::Dark,
-                _ => ThemeChoice::System,
+                Some("system") => ThemeChoice::System,
+                _ => defaults.theme,
             },
             word_wrap: value
                 .get("word_wrap")
@@ -233,11 +282,29 @@ impl Settings {
                 .get("zoom_percent")
                 .and_then(|v| v.as_u64())
                 .map(|z| (z as u32).clamp(Self::ZOOM_MIN, Self::ZOOM_MAX))
-                .unwrap_or(100),
+                .unwrap_or(defaults.zoom_percent),
             status_bar: value
                 .get("status_bar")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true),
+                .unwrap_or(defaults.status_bar),
+            sidebar_open: value
+                .get("sidebar_open")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(defaults.sidebar_open),
+            line_numbers: value
+                .get("line_numbers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(defaults.line_numbers),
+            markdown_preview: value
+                .get("markdown_preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(defaults.markdown_preview),
+            restore_session: value
+                .get("restore_session")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(defaults.restore_session),
+            workspace_folder,
+            recent_files,
         }
     }
 
@@ -247,11 +314,27 @@ impl Settings {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
+        let recent: Vec<String> = self
+            .recent_files
+            .iter()
+            .take(Self::MAX_RECENT_FILES)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let folder = self
+            .workspace_folder
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         let value = serde_json::json!({
             "theme": theme,
             "word_wrap": self.word_wrap,
             "zoom_percent": self.zoom_percent,
             "status_bar": self.status_bar,
+            "sidebar_open": self.sidebar_open,
+            "line_numbers": self.line_numbers,
+            "markdown_preview": self.markdown_preview,
+            "restore_session": self.restore_session,
+            "workspace_folder": folder,
+            "recent_files": recent,
         });
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -292,6 +375,7 @@ pub struct Workspace {
     /// Selection the UI should apply to the editor (tab id, char range).
     pub selection_request: Option<(u64, Range<usize>)>,
     pub settings: Settings,
+    pub folder_notes: Vec<FolderNote>,
     last_disk_check: Option<Instant>,
     journal_warning_shown: bool,
 }
@@ -324,6 +408,12 @@ impl Workspace {
             },
             selection: (0, 0),
             selection_request: None,
+            folder_notes: settings
+                .workspace_folder
+                .as_deref()
+                .filter(|dir| dir.is_dir())
+                .map(markdown::scan_folder)
+                .unwrap_or_default(),
             settings,
             last_disk_check: None,
             journal_warning_shown: false,
@@ -343,6 +433,10 @@ impl Workspace {
 
     pub fn recovery_dir(&self) -> Option<&Path> {
         self.recovery.as_ref().map(|r| r.dir())
+    }
+
+    pub fn has_recovery_journal(&self) -> bool {
+        self.recovery.is_some()
     }
 
     // ----- tabs ---------------------------------------------------------
@@ -534,6 +628,7 @@ impl Workspace {
                 // Start at the top of the file, like Notepad.
                 self.selection = (0, 0);
                 self.selection_request = Some((id, 0..0));
+                self.settings.record_recent(path);
                 self.journal_now(id);
                 self.status = notice;
             }
@@ -544,10 +639,15 @@ impl Workspace {
                 path: path.to_path_buf(),
                 size,
             }),
-            Err(error) => self.prompts.push_back(Prompt::Message {
-                title: "Could not open file".into(),
-                body: format!("{}\n\n{error}.", path.display()),
-            }),
+            Err(error) => {
+                if matches!(error, LoadError::NotFound) {
+                    self.settings.recent_files.retain(|p| p != path);
+                }
+                self.prompts.push_back(Prompt::Message {
+                    title: "Could not open file".into(),
+                    body: format!("{}\n\n{error}.", path.display()),
+                });
+            }
         }
     }
 
@@ -735,6 +835,10 @@ impl Workspace {
                     tab.read_only = false;
                     tab.forced_dirty = false;
                     tab.recompute_dirty();
+                }
+                self.settings.record_recent(&path);
+                if self.settings.workspace_folder.is_some() {
+                    self.refresh_folder_notes();
                 }
                 self.journal_now(id);
                 self.status = format!("Saved {}", path.display());
@@ -1346,6 +1450,153 @@ impl Workspace {
                 body: format!("{error}\n\nThe original notebook was not changed."),
             }),
         }
+    }
+
+    // ----- folder workspace, wikilinks, and clean-exit session ------------
+
+    pub fn open_folder_dialog(&mut self, dialogs: &mut dyn FileDialogs) {
+        match dialogs.pick_folder("Open folder workspace") {
+            Some(folder) => {
+                self.set_workspace_folder(Some(folder.clone()));
+                self.settings.sidebar_open = true;
+                self.status = format!(
+                    "Opened folder {} ({} text/Markdown files indexed).",
+                    folder.display(),
+                    self.folder_notes.len()
+                );
+            }
+            None => self.status = "Open folder cancelled.".into(),
+        }
+    }
+
+    pub fn set_workspace_folder(&mut self, folder: Option<PathBuf>) {
+        self.folder_notes = folder
+            .as_deref()
+            .filter(|dir| dir.is_dir())
+            .map(markdown::scan_folder)
+            .unwrap_or_default();
+        self.settings.workspace_folder = folder;
+    }
+
+    pub fn refresh_folder_notes(&mut self) {
+        self.folder_notes = self
+            .settings
+            .workspace_folder
+            .as_deref()
+            .filter(|dir| dir.is_dir())
+            .map(markdown::scan_folder)
+            .unwrap_or_default();
+    }
+
+    /// Follow a `[[WikiLink]]` target: opens a matching note from the active
+    /// folder workspace or sibling directory if it exists on disk, or opens a
+    /// new unsaved Markdown draft tab without touching disk prematurely.
+    pub fn open_wikilink(&mut self, raw_target: &str) {
+        let target = raw_target
+            .split('|')
+            .next()
+            .unwrap_or(raw_target)
+            .split('#')
+            .next()
+            .unwrap_or(raw_target)
+            .trim();
+        if target.is_empty() {
+            return;
+        }
+        if let Some(found) = markdown::resolve_wikilink(&self.folder_notes, target) {
+            self.open_path(&found, LoadOptions::default());
+            return;
+        }
+        let sibling_dir = self
+            .active_tab()
+            .and_then(|t| t.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.settings.workspace_folder.clone());
+        if let Some(dir) = sibling_dir {
+            for candidate in [dir.join(format!("{target}.md")), dir.join(target)] {
+                if candidate.is_file() {
+                    self.open_path(&candidate, LoadOptions::default());
+                    return;
+                }
+            }
+        }
+        let id = self.new_tab();
+        if let Some(tab) = self.tab_mut(id) {
+            tab.text = format!("# {target}\n\n");
+        }
+        self.text_edited(id);
+        let pos = self.active_tab().map_or(0, |t| t.text.chars().count());
+        self.selection = (pos, pos);
+        self.selection_request = Some((id, pos..pos));
+        self.status = format!("Drafted new note \"{target}\" — save to create file.");
+    }
+
+    /// Persist open saved file tabs to `session.json` on a normal exit when
+    /// `settings.restore_session` is enabled.
+    pub fn save_clean_session(&self, session_path: &Path) {
+        if !self.settings.restore_session {
+            let _ = std::fs::remove_file(session_path);
+            return;
+        }
+        let files: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let active = self
+            .active_tab()
+            .and_then(|t| t.path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned());
+        let payload = serde_json::json!({
+            "format": "notestrike-session-1",
+            "files": files,
+            "active": active,
+        });
+        if let Some(parent) = session_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+            let _ = document::write_atomic(session_path, &bytes, document::FaultPlan::default());
+        }
+    }
+
+    /// Reopen saved tabs from the previous normal exit when no CLI files or
+    /// crash-recovery prompts are pending.
+    pub fn restore_clean_session(&mut self, session_path: &Path) {
+        if !self.settings.restore_session || !self.prompts.is_empty() {
+            return;
+        }
+        let Some(value) = std::fs::read(session_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            return;
+        };
+        if value.get("format").and_then(|v| v.as_str()) != Some("notestrike-session-1") {
+            return;
+        }
+        let Some(items) = value.get("files").and_then(|v| v.as_array()) else {
+            return;
+        };
+        let paths: Vec<PathBuf> = items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.open_paths(&paths);
+        if let Some(active_str) = value.get("active").and_then(|v| v.as_str()) {
+            let active_path = PathBuf::from(active_str);
+            if let Some(id) = self.find_open(&active_path) {
+                self.activate(id);
+            }
+        }
+        self.status = format!("Restored {} tab(s) from previous session.", paths.len());
     }
 }
 

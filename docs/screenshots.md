@@ -1,6 +1,8 @@
 # Screenshot notes
 
-Every image in `assets/screenshots/` is a real frame of the NoteStrike build at commit `ab6deae`. Each was produced on Windows 11 by the app's own `--capture OUT.png WIDTH HEIGHT [FILES]` mode. That mode opens the real window, waits a few painted frames, asks eframe for a screenshot of the window, writes it as a PNG, and exits cleanly. The images are cropped to the app window by construction. No mockups or edits were made.
+> **2026-12-25 Studio UI Refresh (`feat/modernize-ui-20261225`):** `src/native_ui.rs` was redesigned to the 2026 PWDS Strike Dark-Studio standard (`#111318` / `#181B22` + `#F97316` Strike orange, resizable Workspace Sidebar, synchronized Line-Number Gutter, inline Find match highlighting, and `Ctrl+Shift+P` Command Palette). Run `python scripts/ci_capture.py target/release/notestrike.exe ./captures` (or collect the `notestrike-captures-*` artifact from `.github/workflows/native-editor.yml`) to regenerate live native `--capture` PNGs on any desktop or CI runner without Windows Smart App Control unsigned-binary blocks.
+
+Every image currently committed in `assets/screenshots/` is a real frame of the earlier NoteStrike 0.2 baseline build at commit `ab6deae`. Each was produced on Windows 11 by the app's own `--capture OUT.png WIDTH HEIGHT [FILES]` mode. That mode opens the real window, waits a few painted frames, asks eframe for a screenshot of the window, writes it as a PNG, and exits cleanly. The images are cropped to the app window by construction. No mockups or edits were made.
 
 All visible text is sample content written for these captures. The files lived in `%TEMP%\NoteStrike-samples\docs`, and each run used its own `NOTESTRIKE_DATA_DIR`.
 

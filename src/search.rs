@@ -127,6 +127,44 @@ pub fn count_matches(hay: &str, needle: &str, opts: FindOptions) -> usize {
     count
 }
 
+/// Collect up to `limit` non-overlapping byte match ranges for live editor
+/// highlighting without unbounded work on single-character searches.
+pub fn find_all(hay: &str, needle: &str, opts: FindOptions, limit: usize) -> Vec<Range<usize>> {
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let no_wrap = FindOptions {
+        wrap_around: false,
+        ..opts
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    while out.len() < limit {
+        let Some(range) = find_next(hay, needle, from, no_wrap) else {
+            break;
+        };
+        from = range.end.max(range.start + 1);
+        out.push(range);
+    }
+    out
+}
+
+/// Whitespace-delimited word count for document telemetry.
+pub fn word_count(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// Char indices where each 1-based logical line starts (`line_starts[0] == 0`).
+pub fn line_starts_chars(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, ch) in text.chars().enumerate() {
+        if ch == '\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
 /// Replace every match; returns the new text and the number of replacements.
 pub fn replace_all(
     hay: &str,

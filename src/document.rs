@@ -4,6 +4,14 @@
 //! * Saves are atomic: the bytes go to a temporary file in the same folder,
 //!   are flushed with `fsync`, and only then renamed over the target. An
 //!   interrupted save leaves the original file untouched.
+//!   Platform notes: `rename` replaces an existing file on every OS (on
+//!   Windows std uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`), but Windows
+//!   can briefly refuse while a scanner holds the file, so that case is
+//!   retried. On Unix the folder is `fsync`ed after the rename so the new
+//!   name survives a power cut, and the original file's permission bits are
+//!   copied to the replacement (an `0600` file stays private).
+//! * A file is read-only when its read-only attribute / write bits say so
+//!   or, on Unix, when this user cannot open it for writing.
 //! * Every loaded or saved file keeps a [`DiskSnapshot`] (length, modified
 //!   time, SHA-256) so a save refuses to overwrite a file that another program
 //!   changed, unless the user explicitly chooses to overwrite it.
@@ -135,7 +143,6 @@ pub fn load(path: &Path, options: LoadOptions) -> Result<LoadedFile, LoadError> 
     check_size(metadata.len(), options.allow_large)?;
     let mut file = fs::File::open(path).map_err(|e| LoadError::Io(e.to_string()))?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    // Read at most one byte past the hard limit in case the file grew.
     Read::by_ref(&mut file)
         .take(HARD_SIZE_LIMIT + 1)
         .read_to_end(&mut bytes)
@@ -159,7 +166,7 @@ pub fn load(path: &Path, options: LoadOptions) -> Result<LoadedFile, LoadError> 
         invalid_sequences: decoded.invalid_sequences,
         first_invalid_offset: decoded.first_invalid_offset,
         contains_nul: decoded.contains_nul,
-        read_only: metadata.permissions().readonly(),
+        read_only: is_read_only(path, &metadata),
         snapshot: DiskSnapshot::of_bytes(&bytes, modified),
     })
 }
@@ -187,10 +194,6 @@ pub enum DiskState {
     Missing,
 }
 
-/// Compare the file on disk with a snapshot. Length and modified time are
-/// checked first; the file is only re-hashed when those differ, so touching a
-/// file without changing its bytes is not reported as a change. This cheap
-/// check is used for background polling; saves use [`disk_state_exact`].
 pub fn disk_state(
     path: &Path,
     snapshot: &DiskSnapshot,
@@ -198,8 +201,6 @@ pub fn disk_state(
     compare_disk(path, snapshot, false)
 }
 
-/// Like [`disk_state`] but always re-hashes the file, so a same-size edit
-/// within the file system's timestamp resolution is still detected.
 pub fn disk_state_exact(
     path: &Path,
     snapshot: &DiskSnapshot,
@@ -241,11 +242,8 @@ fn compare_disk(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveError {
-    /// The file changed on disk since it was loaded or last saved.
     ChangedOnDisk,
-    /// The file is marked read-only.
     ReadOnly,
-    /// The OS refused access (permissions, locked folder, ...).
     PermissionDenied(String),
     Unrepresentable(Unrepresentable),
     Io(String),
@@ -263,28 +261,20 @@ impl std::fmt::Display for SaveError {
     }
 }
 
-/// What to write and what we believe is on disk.
 pub struct SaveRequest<'a> {
     pub path: &'a Path,
-    /// Editor text; line endings are converted to `eol`.
     pub text: &'a str,
     pub encoding: TextEncoding,
     pub utf16_bom: bool,
     pub eol: LineEnding,
-    /// Snapshot of the file as last loaded/saved. `None` for a new file or a
-    /// Save As target (the OS dialog already confirmed the overwrite).
     pub expected: Option<&'a DiskSnapshot>,
-    /// Overwrite even if the file changed on disk (explicit user choice).
     pub overwrite_external_changes: bool,
 }
 
-/// Test hook to simulate a save that is interrupted after the temporary file
-/// is written but before it replaces the target (power loss, crash, kill).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FaultPlan {
     pub fail_before_rename: bool,
-    /// Leave the temporary file behind, as a killed process would.
     pub leave_temp_file: bool,
 }
 
@@ -306,7 +296,7 @@ pub fn save_with_faults(
             if !metadata.is_file() {
                 return Err(SaveError::Io("the target is not a regular file".into()));
             }
-            if metadata.permissions().readonly() {
+            if is_read_only(&target, &metadata) {
                 return Err(SaveError::ReadOnly);
             }
             if let Some(expected) = request.expected
@@ -319,8 +309,6 @@ pub fn save_with_faults(
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Saving a file that was deleted externally recreates it, but only
-            // when the user asked to overwrite external changes.
             if request.expected.is_some() && !request.overwrite_external_changes {
                 return Err(SaveError::ChangedOnDisk);
             }
@@ -356,7 +344,6 @@ fn io_error(error: io::Error) -> SaveError {
     }
 }
 
-/// Save through a symlink to the file it points at, keeping the link.
 fn resolve_symlink(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -366,11 +353,8 @@ fn resolve_symlink(path: &Path) -> PathBuf {
     }
 }
 
-/// Name prefix of NoteStrike temporary files, so they are easy to recognise.
 pub const TEMP_MARKER: &str = ".notestrike-save-";
 
-/// Write `bytes` to `path` atomically: temp file in the same directory,
-/// `fsync`, then rename over the target (and `fsync` the directory on Unix).
 #[doc(hidden)]
 pub fn write_atomic(path: &Path, bytes: &[u8], faults: FaultPlan) -> io::Result<()> {
     write_atomic_impl(path, bytes, faults, || Ok(()), |error| error)
@@ -414,6 +398,7 @@ fn write_atomic_impl<E>(
             "simulated interruption before rename",
         )));
     }
+    copy_permissions(path, &temp);
     if let Err(error) = rename_with_retry(&temp, path, &mut check_target, &map_io) {
         let _ = fs::remove_file(&temp);
         return Err(error);
@@ -422,9 +407,6 @@ fn write_atomic_impl<E>(
     Ok(())
 }
 
-/// Antivirus scanners and search indexers briefly lock files on Windows. A
-/// sharing violation is retried for up to two seconds; anything else fails.
-/// (Retry policy reused from the previous NoteStrike notebook store.)
 fn rename_with_retry<E>(
     from: &Path,
     to: &Path,
@@ -433,8 +415,6 @@ fn rename_with_retry<E>(
 ) -> Result<(), E> {
     let mut attempt = 0;
     loop {
-        // A Windows sharing lock can release after another program has edited
-        // the file. Recheck immediately before every replacement attempt.
         check_target()?;
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
@@ -448,10 +428,33 @@ fn rename_with_retry<E>(
 }
 
 fn transient_windows_sharing_error(error: &io::Error) -> bool {
-    // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION. Access denied (5)
-    // is not retried: it is how Windows reports read-only or ACL refusals.
     cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
 }
+
+fn is_read_only(path: &Path, metadata: &fs::Metadata) -> bool {
+    if metadata.permissions().readonly() {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Err(error) = OpenOptions::new().write(true).open(path)
+        && error.kind() == io::ErrorKind::PermissionDenied
+    {
+        return true;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    false
+}
+
+#[cfg(unix)]
+fn copy_permissions(original: &Path, replacement: &Path) {
+    if let Ok(metadata) = fs::metadata(original) {
+        let _ = fs::set_permissions(replacement, metadata.permissions());
+    }
+}
+
+#[cfg(not(unix))]
+fn copy_permissions(_original: &Path, _replacement: &Path) {}
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) {

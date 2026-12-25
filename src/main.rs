@@ -3,6 +3,8 @@
 //! Usage: `notestrike [FILE ...]` opens each file in a tab.
 //! `notestrike --capture OUT.png [WIDTH HEIGHT] [FILE ...]` renders the real
 //! window once, writes it to OUT.png, and exits (documentation screenshots).
+//! In capture mode `--find TEXT REPLACEMENT`, `--about`, or `--palette` (after
+//! the size) opens the find/replace bar, About dialog, or Command Palette first.
 
 // No console window for the release build on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -12,18 +14,20 @@ use std::process::ExitCode;
 
 use eframe::egui;
 use notestrike::native_ui::{self, NativeDialogs, NoteStrikeApp};
-use notestrike::recovery::{self, RecoveryStore};
+use notestrike::paths::AppDirs;
+use notestrike::recovery::RecoveryStore;
 use notestrike::workspace::{Settings, Workspace};
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut capture: Option<PathBuf> = None;
-    let mut size = [960.0_f32, 640.0];
+    let mut size = [1120.0_f32, 720.0];
     if args.first().is_some_and(|a| a == "--capture") {
         if args.len() < 2 || !args[1].ends_with(".png") {
             eprintln!("Usage: notestrike --capture OUT.png [WIDTH HEIGHT] [FILE ...]");
             return ExitCode::FAILURE;
         }
+        size = [960.0_f32, 640.0];
         capture = Some(PathBuf::from(&args[1]));
         args.drain(..2);
         if args.len() >= 2
@@ -37,21 +41,63 @@ fn main() -> ExitCode {
             args.drain(..2);
         }
     }
+    let mut find: Option<(String, String)> = None;
+    let mut about = false;
+    let mut palette = false;
+    if capture.is_some() {
+        if args.first().is_some_and(|a| a == "--find") && args.len() >= 3 {
+            find = Some((args[1].clone(), args[2].clone()));
+            args.drain(..3);
+        } else if args.first().is_some_and(|a| a == "--about") {
+            about = true;
+            args.drain(..1);
+        } else if args.first().is_some_and(|a| a == "--palette") {
+            palette = true;
+            args.drain(..1);
+        }
+    }
     let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
 
-    let data_dir = recovery::data_dir();
-    let recovery = data_dir
+    let dirs = AppDirs::current();
+    if let Some(dirs) = &dirs
+        && let Err(error) = dirs.migrate()
+    {
+        eprintln!("NoteStrike: could not copy settings from an earlier version: {error}");
+    }
+    let recovery = dirs
         .as_ref()
-        .and_then(|dir| RecoveryStore::open(&dir.join("recovery")).ok());
-    let settings_path = data_dir.as_ref().map(|dir| dir.join("settings.json"));
+        .and_then(|dirs| RecoveryStore::open(&dirs.recovery_dir).ok());
+    let settings_path = dirs.map(|dirs| dirs.settings_file);
+    let session_path = settings_path
+        .as_ref()
+        .map(|p| p.with_file_name("session.json"));
     let settings = settings_path
         .as_deref()
         .map(Settings::load)
         .unwrap_or_default();
     let mut ws = Workspace::new(recovery, settings);
-    ws.open_paths(&files);
+    if !files.is_empty() {
+        ws.open_paths(&files);
+    } else if capture.is_none()
+        && let Some(ref session_file) = session_path
+    {
+        ws.restore_clean_session(session_file);
+    }
+    if let Some((needle, replacement)) = find {
+        ws.find.needle = needle;
+        ws.find.replacement = replacement;
+        ws.show_find(true);
+        ws.find.focus_request = false;
+        ws.find_step(true);
+    }
+    if about {
+        ws.prompts.push_back(notestrike::workspace::Prompt::About);
+    }
 
     let mut app = NoteStrikeApp::new(ws, Box::new(NativeDialogs), settings_path);
+    if palette {
+        app.open_command_palette();
+    }
     let capture_result = capture.map(|path| app.capture_once(path));
 
     let mut viewport = egui::ViewportBuilder::default()

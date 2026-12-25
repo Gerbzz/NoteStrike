@@ -1,0 +1,23 @@
+{
+  "app_id": "notestrike",
+  "name": "NoteStrike",
+  "publisher": "PWDS",
+  "suite": "PWDS Strike",
+  "channel_version": "0.2.0",
+  "exe": "notestrike.exe",
+  "cli_exe": "notestrike-cli.exe",
+  "appdata_roaming": "%APPDATA%\\PWDS\\NoteStrike",
+  "appdata_local": "%LOCALAPPDATA%\\PWDS\\NoteStrike",
+  "open_args_contract": "positional",
+  "file_associations": [
+    ".txt",
+    ".md",
+    ".markdown",
+    ".log",
+    ".ini",
+    ".cfg",
+    ".toml",
+    ".json",
+    ".csv"
+  ]
+}

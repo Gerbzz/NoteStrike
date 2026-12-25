@@ -281,7 +281,7 @@ fn open_exclusive_lock(path: &Path) -> io::Result<fs::File> {
 }
 
 /// A session is alive while some process still holds its lock.
-fn session_is_alive(dir: &Path, session: &str) -> bool {
+pub(crate) fn session_is_alive(dir: &Path, session: &str) -> bool {
     let lock = dir.join(format!("{session}.lock"));
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock) else {
         return false;
