@@ -1,0 +1,278 @@
+name: Release Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notestrike-release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-x64:
+    name: Build & Package NoteStrike (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      STRIKE_REQUIRE_ICON: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain (MSVC x64, edition 2024)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-release
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check formatting and Clippy lints
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fmt --check failed.' }
+          cargo clippy --locked --all-features --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy (all-features) failed.' }
+          cargo clippy --locked --no-default-features --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy (no-default-features) failed.' }
+
+      - name: Run full editor, encoding, atomic-save, recovery, and WCAG theme test suite
+        shell: pwsh
+        run: |
+          cargo test --locked --all-features --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'NoteStrike test suite failed.' }
+
+      - name: Build Windows x64 release binaries (desktop GUI + CLI)
+        shell: pwsh
+        run: |
+          cargo build --locked --release --all-features --bin notestrike --bin notestrike-cli --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'NoteStrike Windows x64 release build failed.' }
+
+      - name: Verify geometric identity, embedded 7-size PE icon, PE headers, stage portable ZIP, and write build-manifest.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = 'x86_64-pc-windows-msvc'
+          $binDir = Join-Path 'target' "$target/release"
+          $dist = Join-Path $PWD 'dist'
+          $stage = Join-Path $dist 'NoteStrike-windows-x64'
+          $archiveName = 'NoteStrike-windows-x64.zip'
+
+          $guiSrc = Join-Path $binDir 'notestrike.exe'
+          $cliSrc = Join-Path $binDir 'notestrike-cli.exe'
+          if (-not (Test-Path -LiteralPath $guiSrc)) { throw "Missing release GUI binary: $guiSrc" }
+          if (-not (Test-Path -LiteralPath $cliSrc)) { throw "Missing release CLI binary: $cliSrc" }
+
+          # Verify approved geometric identity and embedded 7-size Windows PE icon resource
+          python scripts/verify_geometric_identity.py `
+            --svg assets/branding/NoteStrike-geometric.svg `
+            --png assets/branding/NoteStrike-geometric.png `
+            --ico assets/branding/NoteStrike-geometric.ico `
+            --original assets/branding/NoteStrike.png `
+            --original-sha256 5080e6f31e7319b14985d1dd0e6193d0241b4fc8702cf8641966f4e2a6c8b818 `
+            --exe $guiSrc
+          if ($LASTEXITCODE -ne 0) { throw 'Geometric identity / PE icon verification failed.' }
+
+          python scripts/test_icon_resource_verifier.py
+          if ($LASTEXITCODE -ne 0) { throw 'Icon resource verifier unit tests failed.' }
+
+          if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          $guiDst = Join-Path $stage 'notestrike.exe'
+          $cliDst = Join-Path $stage 'notestrike-cli.exe'
+          Copy-Item -LiteralPath $guiSrc -Destination $guiDst -Force
+          Copy-Item -LiteralPath $cliSrc -Destination $cliDst -Force
+
+          function Get-PeHeader([string] $Path) {
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            return @{
+              Machine   = [BitConverter]::ToUInt16($bytes, $pe + 4)
+              Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
+            }
+          }
+
+          foreach ($spec in @(@($guiDst, 'notestrike.exe', 2), @($cliDst, 'notestrike-cli.exe', 3))) {
+            $h = Get-PeHeader $spec[0]
+            if ($h.Machine -ne 0x8664) {
+              throw "$($spec[1]) PE machine 0x$('{0:X}' -f $h.Machine) != 0x8664 (x86_64)"
+            }
+            if ($h.Subsystem -ne $spec[2]) {
+              throw "$($spec[1]) PE subsystem $($h.Subsystem) != $($spec[2])"
+            }
+            Write-Host "Verified $($spec[1]): x86_64 PE subsystem $($h.Subsystem)"
+          }
+
+          # End-to-end CLI smoke test: inspect encoding & line endings of README.md
+          $inspectOut = (& $cliDst inspect README.md | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $inspectOut -notmatch 'encoding\s+utf-8' -or $inspectOut -notmatch 'invalid_sequences\s+0') {
+            throw "notestrike-cli.exe inspect smoke test failed: $inspectOut"
+          }
+
+          $brandDst = Join-Path $stage 'assets/branding'
+          New-Item -ItemType Directory -Path $brandDst -Force | Out-Null
+          foreach ($asset in @(
+            'NoteStrike-geometric.svg',
+            'NoteStrike-geometric.png',
+            'NoteStrike-geometric.ico',
+            'PWDS-logo.png',
+            'provenance.json'
+          )) {
+            Copy-Item -LiteralPath (Join-Path 'assets/branding' $asset) -Destination (Join-Path $brandDst $asset) -Force
+          }
+
+          foreach ($docFile in @('strike-app.json', 'PROJECT.md', 'README.md', 'SOURCE_SCOPE.md')) {
+            Copy-Item -LiteralPath $docFile -Destination (Join-Path $stage $docFile) -Force
+          }
+
+          $meta = Get-Content -LiteralPath 'strike-app.json' -Raw | ConvertFrom-Json
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          $pkgVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { $meta.version }
+          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $env:GITHUB_REF.Substring('refs/tags/v'.Length)
+          } else {
+            $pkgVersion
+          }
+          $commit = (git rev-parse HEAD).Trim()
+
+          $guiHash = (Get-FileHash -LiteralPath $guiDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $guiSize = (Get-Item -LiteralPath $guiDst).Length
+          $cliHash = (Get-FileHash -LiteralPath $cliDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $cliSize = (Get-Item -LiteralPath $cliDst).Length
+
+          $checksums = [ordered]@{}
+          $fileEntries = Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+            $fileHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksums[$rel] = $fileHash
+            [ordered]@{
+              path       = $rel
+              sha256     = $fileHash
+              size_bytes = $_.Length
+            }
+          }
+
+          $builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $manifest = [ordered]@{
+            id              = $meta.id
+            name            = $meta.name
+            repo            = $meta.repo
+            version         = $version
+            commit          = $commit
+            upstream        = $meta.upstream
+            upstream_commit = $meta.upstream_commit
+            platform        = 'windows-x64'
+            target          = $target
+            binary_name     = 'notestrike.exe'
+            cli_binary_name = 'notestrike-cli.exe'
+            archive         = $archiveName
+            ui_theme        = $meta.ui_theme
+            sha256          = $guiHash
+            binary_sha256   = $guiHash
+            size_bytes      = $guiSize
+            cli_sha256      = $cliHash
+            cli_size_bytes  = $cliSize
+            built_at_utc    = $builtAt
+            checksums       = $checksums
+            files           = @($fileEntries)
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $stageManifestPath = Join-Path $stage 'build-manifest.json'
+          [System.IO.File]::WriteAllText($stageManifestPath, ($manifest | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+
+          # Package portable ZIP with strict POSIX forward-slash entry paths for PWDS Strike Launcher
+          $zipPath = Join-Path $dist $archiveName
+          python -c "import pathlib, sys, zipfile; stage = pathlib.Path(sys.argv[1]); out = pathlib.Path(sys.argv[2]); files = sorted(p for p in stage.rglob('*') if p.is_file()); zf = zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9); [zf.write(p, p.relative_to(stage).as_posix()) for p in files]; zf.close()" $stage $zipPath
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipPath)) {
+            throw 'Failed to create NoteStrike-windows-x64.zip'
+          }
+
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipSize = (Get-Item -LiteralPath $zipPath).Length
+
+          $manifest['archive_sha256'] = $zipHash
+          $manifest['archive_size_bytes'] = $zipSize
+          $distManifestPath = Join-Path $dist 'build-manifest.json'
+          [System.IO.File]::WriteAllText($distManifestPath, ($manifest | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path $dist "$archiveName.sha256"),
+            "$zipHash  $archiveName`n",
+            $utf8NoBom
+          )
+          $sums = @(
+            "$zipHash  $archiveName"
+            "$guiHash  notestrike.exe"
+            "$cliHash  notestrike-cli.exe"
+          )
+          [System.IO.File]::WriteAllText(
+            (Join-Path $dist 'SHA256SUMS.txt'),
+            ($sums -join "`n") + "`n",
+            $utf8NoBom
+          )
+
+          # Verify portable archive contains required root executables, metadata, and forward-slash entries
+          python -c "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1]); names = set(zf.namelist()); bad = [n for n in names if '\\' in n or ':' in n]; assert not bad, f'Unsafe ZIP paths: {bad}'; req = {'notestrike.exe', 'notestrike-cli.exe', 'build-manifest.json', 'strike-app.json', 'PROJECT.md', 'README.md', 'SOURCE_SCOPE.md', 'assets/branding/NoteStrike-geometric.png'}; missing = req - names; assert not missing, f'Missing ZIP entries: {missing}'" $zipPath
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Portable ZIP archive structural verification failed.'
+          }
+          Remove-Item -LiteralPath $stage -Recurse -Force
+
+          Write-Host "GUI (notestrike.exe): $([math]::Round($guiSize / 1MB, 2)) MiB  sha256=$guiHash"
+          Write-Host "CLI (notestrike-cli.exe): $([math]::Round($cliSize / 1KB, 2)) KiB  sha256=$cliHash"
+          Write-Host "ZIP ($archiveName): $([math]::Round($zipSize / 1MB, 2)) MiB  sha256=$zipHash"
+
+      - name: Upload Windows x64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoteStrike-windows-x64
+          path: |
+            dist/NoteStrike-windows-x64.zip
+            dist/build-manifest.json
+            dist/NoteStrike-windows-x64.zip.sha256
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows x64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: NoteStrike-windows-x64
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/NoteStrike-windows-x64.zip
+            dist/build-manifest.json
+            dist/NoteStrike-windows-x64.zip.sha256
+            dist/SHA256SUMS.txt

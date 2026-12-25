@@ -340,7 +340,7 @@ pub mod palette {
         text: Color32::from_rgb(0xF1, 0xF5, 0xF9),
         editor_text: Color32::from_rgb(0xE8, 0xEE, 0xF6),
         weak_text: Color32::from_rgb(0xA3, 0xAD, 0xBF),
-        gutter_text: Color32::from_rgb(0x6E, 0x7A, 0x90),
+        gutter_text: Color32::from_rgb(0x7B, 0x87, 0x9E),
         accent: Color32::from_rgb(0xF9, 0x73, 0x16),
         accent_text: Color32::from_rgb(0xFB, 0x92, 0x3C),
         accent_soft: Color32::from_rgba_unmultiplied(0xF9, 0x73, 0x16, 36),
@@ -373,7 +373,7 @@ pub mod palette {
         accent_text: Color32::from_rgb(0x9A, 0x34, 0x12),
         accent_soft: Color32::from_rgba_unmultiplied(0xEA, 0x58, 0x0C, 28),
         match_bg: Color32::from_rgba_unmultiplied(0xFB, 0x92, 0x3C, 72),
-        ok_dot: Color32::from_rgb(0x16, 0xA3, 0x4A),
+        ok_dot: Color32::from_rgb(0x14, 0x7A, 0x38),
         warn_text: Color32::from_rgb(0x9A, 0x34, 0x12),
         error_text: Color32::from_rgb(0xB9, 0x1C, 0x1C),
         notice_bg: Color32::from_rgb(0xFF, 0xF7, 0xED),
@@ -2309,7 +2309,6 @@ impl NoteStrikeApp {
         let p = palette::for_dark(ui.visuals().dark_mode);
         let zoom_scale = self.ws.settings.zoom_percent as f32 / 100.0;
         let font = FontId::monospace(BASE_FONT_SIZE * zoom_scale);
-        let gutter_font = FontId::monospace((BASE_FONT_SIZE - 1.5).max(10.0) * zoom_scale);
         let wrap = self.ws.settings.word_wrap;
         let show_gutter = self.ws.settings.line_numbers;
 
@@ -2338,13 +2337,18 @@ impl NoteStrikeApp {
 
         let total_lines = search::line_count(&self.ws.tabs[index].text);
         let digits = total_lines.max(99).to_string().len();
+        let max_gutter_font = 88.0 / (digits as f32 * 0.64);
+        let gutter_font_size = ((BASE_FONT_SIZE - 1.5).max(10.0) * zoom_scale).min(max_gutter_font);
+        let gutter_font = FontId::monospace(gutter_font_size);
         let gutter_width = if show_gutter {
-            ((digits as f32 * gutter_font.size * 0.62) + 22.0).round()
+            ((digits as f32 * gutter_font.size * 0.62) + 20.0)
+                .round()
+                .min(108.0)
         } else {
             0.0
         };
         let left_text_margin = if show_gutter {
-            (gutter_width + 14.0).clamp(36.0, 120.0) as i8
+            (gutter_width + 14.0).clamp(36.0, 122.0) as i8
         } else {
             14
         };
@@ -2369,6 +2373,7 @@ impl NoteStrikeApp {
                             ..Default::default()
                         },
                         break_on_newline: true,
+                        keep_trailing_whitespace: true,
                         ..Default::default()
                     };
                     let normal_fmt = TextFormat::simple(font.clone(), text_color);
@@ -2389,7 +2394,8 @@ impl NoteStrikeApp {
                     return ui.fonts_mut(|f| f.layout_job(job));
                 }
             }
-            let job = LayoutJob::simple(text.to_owned(), font.clone(), text_color, max_width);
+            let mut job = LayoutJob::simple(text.to_owned(), font.clone(), text_color, max_width);
+            job.keep_trailing_whitespace = true;
             ui.fonts_mut(|f| f.layout_job(job))
         };
 
@@ -4124,10 +4130,18 @@ mod tests {
                     p.editor_text,
                     over(p.selection_bg, p.canvas),
                 ),
+                (
+                    "inline match highlighted text",
+                    p.editor_text,
+                    over(p.match_bg, p.canvas),
+                ),
                 ("weak text on panel", p.weak_text, p.panel),
                 ("weak text on elevated", p.weak_text, p.elevated),
+                ("line-number gutter text", p.gutter_text, p.gutter_bg),
                 ("accent text on panel", p.accent_text, p.panel),
                 ("accent text on elevated", p.accent_text, p.elevated),
+                ("markdown code span text", p.accent_text, p.control),
+                ("saved state text on elevated", p.ok_dot, p.elevated),
                 ("warning text on panel", v.warn_fg_color, p.panel),
                 ("error text on elevated", v.error_fg_color, p.elevated),
                 ("banner text", p.notice_text, p.notice_bg),
