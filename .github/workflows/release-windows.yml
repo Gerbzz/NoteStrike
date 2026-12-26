@@ -2,6 +2,12 @@ name: Release Windows x64
 
 on:
   workflow_dispatch:
+    inputs:
+      require_signed:
+        description: 'Fail the build if Azure Artifact Signing is not configured'
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -18,6 +24,9 @@ jobs:
     name: Build & Package NoteStrike (windows-x64)
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
@@ -66,7 +75,7 @@ jobs:
           cargo build --locked --release --all-features --bin notestrike --bin notestrike-cli --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw 'NoteStrike Windows x64 release build failed.' }
 
-      - name: Verify geometric identity, embedded 7-size PE icon, PE headers, stage portable ZIP, and write build-manifest.json
+      - name: Verify geometric identity, embedded 7-size PE icon, PE headers, and stage portable bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,7 +83,6 @@ jobs:
           $binDir = Join-Path 'target' "$target/release"
           $dist = Join-Path $PWD 'dist'
           $stage = Join-Path $dist 'NoteStrike-windows-x64'
-          $archiveName = 'NoteStrike-windows-x64.zip'
 
           $guiSrc = Join-Path $binDir 'notestrike.exe'
           $cliSrc = Join-Path $binDir 'notestrike-cli.exe'
@@ -144,6 +152,121 @@ jobs:
             Copy-Item -LiteralPath $docFile -Destination (Join-Path $stage $docFile) -Force
           }
 
+      - name: Check Windows signing configuration
+        id: sign_cfg
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ vars.AZURE_CERT_PROFILE || secrets.AZURE_CERT_PROFILE }}
+          REQUIRE_SIGNED: ${{ github.event.inputs.require_signed }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clientId = "$env:AZURE_CLIENT_ID".Trim()
+          $tenantId = "$env:AZURE_TENANT_ID".Trim()
+          $clientSecret = "$env:AZURE_CLIENT_SECRET".Trim()
+          $endpoint = "$env:AZURE_SIGNING_ENDPOINT".Trim()
+          $account = "$env:AZURE_SIGNING_ACCOUNT".Trim()
+          $certProfile = "$env:AZURE_CERT_PROFILE".Trim()
+          $requireSigned = ("$env:REQUIRE_SIGNED".Trim().ToLowerInvariant() -eq 'true')
+
+          $hasCreds = ($clientId -ne '') -and ($tenantId -ne '') -and ($endpoint -ne '') -and ($account -ne '') -and ($certProfile -ne '')
+          $useOidc = ($clientSecret -eq '')
+
+          if ($hasCreds) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "use_oidc=$($useOidc.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "endpoint=$endpoint" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "account=$account" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "profile=$certProfile" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            $mode = if ($useOidc) { 'OIDC' } else { 'Service Principal' }
+            Write-Host "Azure Artifact Signing enabled ($mode): account=$account profile=$certProfile endpoint=$endpoint"
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "use_oidc=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "endpoint=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "account=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "profile=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            if ($requireSigned) {
+              throw 'Azure Artifact Signing is required (require_signed=true) but required AZURE_* secrets/vars are not configured.'
+            }
+            Write-Host '::warning::Azure Artifact Signing not configured; building unsigned release artifacts.'
+          }
+
+      - name: Azure Login (OIDC)
+        if: steps.sign_cfg.outputs.enabled == 'true' && steps.sign_cfg.outputs.use_oidc == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: ${{ secrets.AZURE_SUBSCRIPTION_ID == '' }}
+
+      - name: Sign staged Windows binaries (OIDC)
+        if: steps.sign_cfg.outputs.enabled == 'true' && steps.sign_cfg.outputs.use_oidc == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ steps.sign_cfg.outputs.endpoint || vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ steps.sign_cfg.outputs.account || vars.AZURE_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ steps.sign_cfg.outputs.profile || vars.AZURE_CERT_PROFILE || secrets.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist\NoteStrike-windows-x64
+          files-folder-filter: 'exe,msi'
+          files-folder-recurse: true
+          file-digest: 'SHA256'
+          timestamp-rfc3161: 'http://timestamp.acs.microsoft.com'
+          timestamp-digest: 'SHA256'
+
+      - name: Sign staged Windows binaries (Service Principal)
+        if: steps.sign_cfg.outputs.enabled == 'true' && steps.sign_cfg.outputs.use_oidc != 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ steps.sign_cfg.outputs.endpoint || vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ steps.sign_cfg.outputs.account || vars.AZURE_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ steps.sign_cfg.outputs.profile || vars.AZURE_CERT_PROFILE || secrets.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist\NoteStrike-windows-x64
+          files-folder-filter: 'exe,msi'
+          files-folder-recurse: true
+          file-digest: 'SHA256'
+          timestamp-rfc3161: 'http://timestamp.acs.microsoft.com'
+          timestamp-digest: 'SHA256'
+
+      - name: Verify Authenticode signatures
+        if: steps.sign_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $PWD 'dist\NoteStrike-windows-x64'
+          $binaries = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.msi') })
+          if ($binaries.Count -eq 0) {
+            throw "No .exe or .msi files found to verify in $stage"
+          }
+          foreach ($f in $binaries) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature invalid for $($f.FullName): Status=$($sig.Status) ($($sig.StatusMessage))"
+            }
+            Write-Host "Verified Authenticode signature: $($f.Name) -> $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          }
+
+      - name: Write build-manifest.json and package NoteStrike-windows-x64.zip
+        shell: pwsh
+        env:
+          SIGNING_ENABLED: ${{ steps.sign_cfg.outputs.enabled }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = 'x86_64-pc-windows-msvc'
+          $dist = Join-Path $PWD 'dist'
+          $stage = Join-Path $dist 'NoteStrike-windows-x64'
+          $archiveName = 'NoteStrike-windows-x64.zip'
+          $guiDst = Join-Path $stage 'notestrike.exe'
+          $cliDst = Join-Path $stage 'notestrike-cli.exe'
+
           $meta = Get-Content -LiteralPath 'strike-app.json' -Raw | ConvertFrom-Json
           $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
           $pkgVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { $meta.version }
@@ -186,6 +309,7 @@ jobs:
             cli_binary_name = 'notestrike-cli.exe'
             archive         = $archiveName
             ui_theme        = $meta.ui_theme
+            signed          = ($env:SIGNING_ENABLED -eq 'true')
             sha256          = $guiHash
             binary_sha256   = $guiHash
             size_bytes      = $guiSize
