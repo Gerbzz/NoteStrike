@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/NoteStrike-geometric.svg" alt="NoteStrike: three text strips turn into a folded note" width="128" height="128">
+  <img src="assets/branding/NoteStrike.png" alt="Approved NoteStrike PWDS Strike v2 logo" width="160" height="160">
 </p>
 
 <h1 align="center">NoteStrike</h1>

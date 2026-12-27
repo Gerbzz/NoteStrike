@@ -76,7 +76,7 @@ python scripts/verify_geometric_identity.py `
   --png assets/branding/NoteStrike-geometric.png `
   --ico assets/branding/NoteStrike-geometric.ico `
   --original assets/branding/NoteStrike.png `
-  --original-sha256 5080e6f31e7319b14985d1dd0e6193d0241b4fc8702cf8641966f4e2a6c8b818 `
+  --original-sha256 dde191f63eea9486584111d44dc02a8658713f4755fceea56e1bf1b9a15b3881 `
   --exe target/release/notestrike.exe
 python scripts/test_icon_resource_verifier.py
 ```
