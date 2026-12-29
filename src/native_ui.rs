@@ -283,12 +283,14 @@ pub struct NoteStrikeApp {
     folder_scan_rx: Option<Receiver<(PathBuf, Vec<FolderNote>)>>,
     disk_check_rx: Option<Receiver<DiskCheckResults>>,
     last_disk_poll: Option<Instant>,
+    last_viewport_width: f32,
     capture: Option<CaptureOnce>,
     closing: bool,
 }
 
 const BASE_FONT_SIZE: f32 = 14.0;
 const SIDEBAR_MIN_VIEWPORT_WIDTH: f32 = 680.0;
+const PREVIEW_MIN_VIEWPORT_WIDTH: f32 = 640.0;
 const MAX_HIGHLIGHTED_MATCHES: usize = 2048;
 const MAX_SIDEBAR_FOLDER_FILES: usize = 60;
 const MAX_OUTLINE_HEADINGS: usize = 80;
@@ -911,6 +913,7 @@ impl NoteStrikeApp {
             folder_scan_rx: None,
             disk_check_rx: None,
             last_disk_poll: None,
+            last_viewport_width: 1220.0,
             capture: None,
             closing: false,
         }
@@ -1291,6 +1294,14 @@ impl NoteStrikeApp {
             }
             StudioCommand::ToggleSidebar => {
                 self.ws.settings.sidebar_open = !self.ws.settings.sidebar_open;
+                if self.ws.settings.sidebar_open
+                    && self.last_viewport_width < SIDEBAR_MIN_VIEWPORT_WIDTH
+                {
+                    self.ws.status = format!(
+                        "Workspace sidebar enabled — widen the window to at least {} px to display it.",
+                        SIDEBAR_MIN_VIEWPORT_WIDTH as u32
+                    );
+                }
             }
             StudioCommand::ToggleLineNumbers => {
                 self.ws.settings.line_numbers = !self.ws.settings.line_numbers;
@@ -1300,6 +1311,18 @@ impl NoteStrikeApp {
             }
             StudioCommand::ToggleMarkdownPreview => {
                 self.ws.settings.markdown_preview = !self.ws.settings.markdown_preview;
+                if self.ws.settings.markdown_preview
+                    && self.last_viewport_width < PREVIEW_MIN_VIEWPORT_WIDTH
+                {
+                    self.ws.status = format!(
+                        "Markdown split preview enabled — widen the window to at least {} px to display it.",
+                        PREVIEW_MIN_VIEWPORT_WIDTH as u32
+                    );
+                } else if self.ws.settings.markdown_preview {
+                    self.ws.status = "Markdown split preview shown.".into();
+                } else {
+                    self.ws.status = "Markdown split preview hidden.".into();
+                }
             }
             StudioCommand::ToggleStatusBar => {
                 self.ws.settings.status_bar = !self.ws.settings.status_bar;
@@ -1449,7 +1472,7 @@ impl NoteStrikeApp {
 
     // ----- top studio header & menus -------------------------------------
 
-    fn studio_header(&mut self, ui: &mut egui::Ui, can_show_sidebar: bool) {
+    fn studio_header(&mut self, ui: &mut egui::Ui, can_show_sidebar: bool, can_show_preview: bool) {
         let p = palette::for_dark(ui.visuals().dark_mode);
         let width = ui.available_width();
         let mut open_parent_folder: Option<PathBuf> = None;
@@ -1505,7 +1528,7 @@ impl NoteStrikeApp {
                     self.open_command_palette();
                 }
 
-                if width > 620.0 {
+                if can_show_preview {
                     let preview_on = self.ws.settings.markdown_preview;
                     let preview_resp = toggle_chip(
                         ui,
@@ -1518,9 +1541,11 @@ impl NoteStrikeApp {
                         ),
                     );
                     if preview_resp.clicked() {
-                        self.ws.settings.markdown_preview = !self.ws.settings.markdown_preview;
+                        self.run_command(StudioCommand::ToggleMarkdownPreview);
                     }
+                }
 
+                if width > 620.0 {
                     let find_active = self.ws.find.visible;
                     let find_resp = toggle_chip(
                         ui,
@@ -1585,15 +1610,73 @@ impl NoteStrikeApp {
                     let full_display = parent_buf.display().to_string();
                     let max_chars = ((remaining - 46.0) / 6.5).floor().clamp(14.0, 48.0) as usize;
                     let compact = compact_parent_path(&parent_buf, max_chars);
-                    ui.add_space(6.0);
-                    let btn = egui::Button::new(
-                        RichText::new(&compact)
-                            .font(fonts::mono(11.0))
-                            .color(p.weak_text),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE);
-                    let resp = ui.add(btn).on_hover_text(format!(
+                    let font = fonts::mono(11.0);
+                    let text_galley = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(compact.clone(), font.clone(), p.weak_text)
+                    });
+                    let icon_size = 13.0_f32;
+                    let pad_x = 7.0_f32;
+                    let gap = 6.0_f32;
+                    let pill_w = (pad_x + icon_size + gap + text_galley.size().x + pad_x)
+                        .min((remaining - 10.0).max(60.0));
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(pill_w, 22.0), Sense::click());
+                    let hovered = resp.hovered();
+                    let pressed = resp.is_pointer_button_down_on();
+                    let focused = resp.has_focus();
+                    if pressed || hovered || focused {
+                        let fill = if pressed {
+                            p.control_active
+                        } else if hovered {
+                            p.control_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let stroke = if focused {
+                            Stroke::new(1.5, p.accent)
+                        } else if hovered {
+                            Stroke::new(1.0, p.border)
+                        } else {
+                            Stroke::NONE
+                        };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(5),
+                            fill,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let fg = if hovered || focused {
+                        p.text
+                    } else {
+                        p.weak_text
+                    };
+                    icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y),
+                            Vec2::splat(icon_size),
+                        ),
+                        icons::Icon::Folder,
+                        fg,
+                    );
+                    let text_left = rect.left() + pad_x + icon_size + gap;
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new(text_left, rect.top()),
+                        Pos2::new((rect.right() - pad_x).max(text_left), rect.bottom()),
+                    );
+                    let paint_galley = if hovered || focused {
+                        ui.fonts_mut(|f| f.layout_no_wrap(compact.clone(), font, fg))
+                    } else {
+                        text_galley
+                    };
+                    ui.painter().with_clip_rect(text_clip).galley(
+                        Pos2::new(text_left, rect.center().y - paint_galley.size().y * 0.5),
+                        paint_galley,
+                        fg,
+                    );
+                    let resp = resp.on_hover_text(format!(
                         "{full_display}\nClick to open folder in Workspace sidebar"
                     ));
                     let aria = format!("Open parent folder {compact} in workspace sidebar");
@@ -1603,7 +1686,6 @@ impl NoteStrikeApp {
                     if resp.clicked() {
                         open_parent_folder = Some(parent_buf);
                     }
-                    icons::inline(ui, icons::Icon::Folder, 13.0, p.weak_text);
                 }
             });
         });
@@ -1621,6 +1703,7 @@ impl NoteStrikeApp {
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let p = palette::for_dark(ui.visuals().dark_mode);
         let requested_menu = self.open_menu_request.take();
         {
             let file_resp = ui.menu_button("File", |ui| {
@@ -1853,7 +1936,7 @@ impl NoteStrikeApp {
             }
 
             let format_resp = ui.menu_button("Format", |ui| {
-                ui.checkbox(&mut self.ws.settings.word_wrap, "Word wrap");
+                studio_checkbox(ui, p, &mut self.ws.settings.word_wrap, "Word wrap");
                 ui.separator();
                 let Some(tab_id) = self.ws.active_tab().map(|t| t.id) else {
                     return;
@@ -1899,14 +1982,41 @@ impl NoteStrikeApp {
                     self.open_command_palette();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.ws.settings.sidebar_open, "Workspace sidebar");
-                ui.checkbox(
+                if studio_checkbox(
+                    ui,
+                    p,
+                    &mut self.ws.settings.sidebar_open,
+                    "Workspace sidebar",
+                )
+                .changed()
+                    && self.ws.settings.sidebar_open
+                    && self.last_viewport_width < SIDEBAR_MIN_VIEWPORT_WIDTH
+                {
+                    self.ws.status = format!(
+                        "Workspace sidebar enabled — widen the window to at least {} px to display it.",
+                        SIDEBAR_MIN_VIEWPORT_WIDTH as u32
+                    );
+                }
+                if studio_checkbox(
+                    ui,
+                    p,
                     &mut self.ws.settings.markdown_preview,
                     "Markdown split preview",
-                );
-                ui.checkbox(&mut self.ws.settings.line_numbers, "Line numbers");
-                ui.checkbox(&mut self.ws.settings.status_bar, "Status bar");
-                ui.checkbox(
+                )
+                .changed()
+                    && self.ws.settings.markdown_preview
+                    && self.last_viewport_width < PREVIEW_MIN_VIEWPORT_WIDTH
+                {
+                    self.ws.status = format!(
+                        "Markdown split preview enabled — widen the window to at least {} px to display it.",
+                        PREVIEW_MIN_VIEWPORT_WIDTH as u32
+                    );
+                }
+                studio_checkbox(ui, p, &mut self.ws.settings.line_numbers, "Line numbers");
+                studio_checkbox(ui, p, &mut self.ws.settings.status_bar, "Status bar");
+                studio_checkbox(
+                    ui,
+                    p,
                     &mut self.ws.settings.restore_session,
                     "Restore previous session on startup",
                 );
@@ -2016,58 +2126,99 @@ impl NoteStrikeApp {
                 .collect();
         let outline_count = self.doc_cache.headings.len() + backlinks.len();
 
-        // Segmented navigation strip (single-line uniform height across all 3 views)
+        // Segmented navigation strip (equal 1/3 optically centered segments)
         egui::Frame::NONE
             .fill(p.canvas)
             .stroke(Stroke::new(1.0, p.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(3))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.spacing_mut().button_padding = Vec2::new(4.0, 3.0);
-                ui.columns(3, |cols| {
+                let gap = 3.0_f32;
+                let total_w = ui.available_width();
+                let seg_w = ((total_w - gap * 2.0) / 3.0).max(40.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     let tabs = [
-                        (SidebarTab::Files, "Files".to_owned()),
+                        (SidebarTab::Files, "Files", None),
                         (
                             SidebarTab::Outline,
-                            if outline_count > 0 {
-                                format!("Outline {outline_count}")
-                            } else {
-                                "Outline".to_owned()
-                            },
+                            "Outline",
+                            (outline_count > 0).then_some(outline_count),
                         ),
-                        (SidebarTab::Info, "Info".to_owned()),
+                        (SidebarTab::Info, "Info", None),
                     ];
-                    for (col, (tab, label)) in cols.iter_mut().zip(tabs) {
+                    for (tab, label, count) in tabs {
                         let active = self.sidebar_tab == tab;
-                        let btn = egui::Button::new(
-                            RichText::new(&label)
-                                .font(if active {
-                                    fonts::semibold(11.0)
-                                } else {
-                                    FontId::proportional(11.0)
-                                })
-                                .color(if active { p.text } else { p.weak_text }),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Truncate)
-                        .fill(if active {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(seg_w, 25.0), Sense::click());
+                        let hovered = resp.hovered();
+                        let focused = resp.has_focus();
+                        let fill = if active {
                             p.elevated
+                        } else if hovered {
+                            p.control
                         } else {
                             Color32::TRANSPARENT
-                        })
-                        .stroke(if active {
-                            Stroke::new(1.0, p.border)
+                        };
+                        let stroke = if focused {
+                            Stroke::new(1.5, p.accent)
+                        } else if active {
+                            Stroke::new(1.0, p.control_border)
                         } else {
                             Stroke::NONE
-                        })
-                        .min_size(Vec2::new(col.available_width(), 24.0));
-                        let resp = col.add(btn);
+                        };
+                        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(4),
+                                fill,
+                                stroke,
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        let mut job = LayoutJob::default();
+                        let text_font = if active {
+                            fonts::semibold(11.5)
+                        } else {
+                            FontId::proportional(11.5)
+                        };
+                        let text_color = if active || hovered {
+                            p.text
+                        } else {
+                            p.weak_text
+                        };
+                        job.append(label, 0.0, TextFormat::simple(text_font, text_color));
+                        if let Some(n) = count {
+                            job.append(
+                                &format!(" · {n}"),
+                                0.0,
+                                TextFormat::simple(
+                                    fonts::mono(10.5),
+                                    if active { p.accent_text } else { p.weak_text },
+                                ),
+                            );
+                        }
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        let clip = rect.shrink2(Vec2::new(3.0, 0.0));
+                        let text_pos = Pos2::new(
+                            (rect.center().x - galley.size().x * 0.5).max(clip.left()),
+                            rect.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter()
+                            .with_clip_rect(clip)
+                            .galley(text_pos, galley, text_color);
+
+                        let aria = match count {
+                            Some(n) => format!("Sidebar view: {label} ({n})"),
+                            None => format!("Sidebar view: {label}"),
+                        };
                         resp.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::WidgetType::SelectableLabel,
                                 true,
                                 active,
-                                format!("Sidebar view: {label}"),
+                                &aria,
                             )
                         });
                         if resp.clicked() {
@@ -2176,33 +2327,82 @@ impl NoteStrikeApp {
                                     .color(p.weak_text),
                                 );
                             } else {
-                                for note in matching.iter().take(MAX_SIDEBAR_FOLDER_FILES) {
-                                    let is_open = active_path == Some(note.path.as_path());
-                                    let text = RichText::new(&note.file_name)
-                                        .font(if is_open {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for note in matching.iter().take(MAX_SIDEBAR_FOLDER_FILES) {
+                                        let is_open = active_path == Some(note.path.as_path());
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 24.0),
+                                            Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let focused = resp.has_focus();
+                                        let fill = if resp.is_pointer_button_down_on() {
+                                            p.control_active
+                                        } else if is_open {
+                                            p.elevated
+                                        } else if hovered {
+                                            p.control_hover
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let stroke = if focused {
+                                            Stroke::new(1.5, p.accent)
+                                        } else if is_open {
+                                            Stroke::new(1.0, p.border)
+                                        } else {
+                                            Stroke::NONE
+                                        };
+                                        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                                            ui.painter().rect(
+                                                rect,
+                                                CornerRadius::same(5),
+                                                fill,
+                                                stroke,
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                        let fg = if is_open || hovered {
+                                            p.text
+                                        } else {
+                                            p.weak_text
+                                        };
+                                        let font = if is_open {
                                             fonts::semibold(12.0)
                                         } else {
                                             FontId::proportional(12.0)
-                                        })
-                                        .color(if is_open { p.text } else { p.weak_text });
-                                    let row_btn = egui::Button::selectable(is_open, text)
-                                        .frame_when_inactive(false)
-                                        .min_size(Vec2::new(ui.available_width(), 22.0));
-                                    let resp = ui
-                                        .add(row_btn)
-                                        .on_hover_text(note.path.display().to_string());
-                                    resp.widget_info(|| {
-                                        egui::WidgetInfo::selected(
-                                            egui::WidgetType::SelectableLabel,
-                                            true,
-                                            is_open,
-                                            format!("Folder file {}", note.file_name),
-                                        )
-                                    });
-                                    if resp.clicked() {
-                                        open_file_path = Some(note.path.clone());
+                                        };
+                                        let mut job = LayoutJob::single_section(
+                                            note.file_name.clone(),
+                                            TextFormat::simple(font, fg),
+                                        );
+                                        job.wrap = TextWrapping::truncate_at_width(
+                                            (rect.width() - 16.0).max(20.0),
+                                        );
+                                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                rect.left() + 8.0,
+                                                rect.center().y - galley.size().y * 0.5,
+                                            ),
+                                            galley,
+                                            fg,
+                                        );
+                                        let resp = resp
+                                            .on_hover_text(note.path.display().to_string());
+                                        resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                true,
+                                                is_open,
+                                                format!("Folder file {}", note.file_name),
+                                            )
+                                        });
+                                        if resp.clicked() {
+                                            open_file_path = Some(note.path.clone());
+                                        }
                                     }
-                                }
+                                });
                                 if total_matching > MAX_SIDEBAR_FOLDER_FILES {
                                     let hidden = total_matching - MAX_SIDEBAR_FOLDER_FILES;
                                     ui.label(
@@ -2379,35 +2579,109 @@ impl NoteStrikeApp {
                                     .color(p.weak_text),
                             );
                         } else {
-                            for path in &self.ws.settings.recent_files {
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| path.display().to_string());
-                                let folder = path
-                                    .parent()
-                                    .map(|d| compact_parent_path(d, 30))
-                                    .unwrap_or_default();
-                                let resp = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(&name).size(12.0).color(p.text),
-                                        )
-                                        .frame_when_inactive(false),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                if resp.clicked() {
-                                    open_file_path = Some(path.clone());
-                                }
-                                if !folder.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(folder).size(10.5).color(p.weak_text),
-                                        )
-                                        .truncate(),
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for path in &self.ws.settings.recent_files {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.display().to_string());
+                                    let folder = path
+                                        .parent()
+                                        .map(|d| compact_parent_path(d, 30))
+                                        .unwrap_or_default();
+                                    let row_h = if folder.is_empty() { 24.0 } else { 38.0 };
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), row_h),
+                                        Sense::click(),
                                     );
+                                    let hovered = resp.hovered();
+                                    let focused = resp.has_focus();
+                                    let fill = if resp.is_pointer_button_down_on() {
+                                        p.control_active
+                                    } else if hovered {
+                                        p.control_hover
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let stroke = if focused {
+                                        Stroke::new(1.5, p.accent)
+                                    } else {
+                                        Stroke::NONE
+                                    };
+                                    if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(5),
+                                            fill,
+                                            stroke,
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                    let text_w = (rect.width() - 16.0).max(20.0);
+                                    let mut name_job = LayoutJob::single_section(
+                                        name.clone(),
+                                        TextFormat::simple(FontId::proportional(12.0), p.text),
+                                    );
+                                    name_job.wrap = TextWrapping::truncate_at_width(text_w);
+                                    let name_galley = ui.fonts_mut(|f| f.layout_job(name_job));
+                                    if !folder.is_empty() {
+                                        let mut folder_job = LayoutJob::single_section(
+                                            folder.clone(),
+                                            TextFormat::simple(
+                                                FontId::proportional(10.5),
+                                                p.weak_text,
+                                            ),
+                                        );
+                                        folder_job.wrap = TextWrapping::truncate_at_width(text_w);
+                                        let folder_galley =
+                                            ui.fonts_mut(|f| f.layout_job(folder_job));
+                                        let inner_gap = 2.0_f32;
+                                        let total_h = name_galley.size().y
+                                            + inner_gap
+                                            + folder_galley.size().y;
+                                        let top_y = rect.center().y - total_h * 0.5;
+                                        ui.painter().galley(
+                                            Pos2::new(rect.left() + 8.0, top_y),
+                                            name_galley.clone(),
+                                            p.text,
+                                        );
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                rect.left() + 8.0,
+                                                top_y + name_galley.size().y + inner_gap,
+                                            ),
+                                            folder_galley,
+                                            p.weak_text,
+                                        );
+                                    } else {
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                rect.left() + 8.0,
+                                                rect.center().y - name_galley.size().y * 0.5,
+                                            ),
+                                            name_galley,
+                                            p.text,
+                                        );
+                                    }
+                                    let resp = resp.on_hover_text(path.display().to_string());
+                                    let aria = if folder.is_empty() {
+                                        format!("Recent file {name}")
+                                    } else {
+                                        format!("Recent file {name} in {folder}")
+                                    };
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            &aria,
+                                        )
+                                    });
+                                    if resp.clicked() {
+                                        open_file_path = Some(path.clone());
+                                    }
                                 }
-                            }
+                            });
                         }
                     }
 
@@ -2599,7 +2873,9 @@ impl NoteStrikeApp {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                if ui
+                                                ui.spacing_mut().button_padding =
+                                                    Vec2::new(0.0, 1.0);
+                                                let cursor_resp = ui
                                                     .add(
                                                         egui::Button::new(
                                                             RichText::new(pos_text)
@@ -2608,9 +2884,15 @@ impl NoteStrikeApp {
                                                         )
                                                         .frame_when_inactive(false),
                                                     )
-                                                    .on_hover_text("Go to line")
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text("Go to line");
+                                                cursor_resp.widget_info(|| {
+                                                    egui::WidgetInfo::labeled(
+                                                        egui::WidgetType::Button,
+                                                        true,
+                                                        "Go to line from cursor position",
+                                                    )
+                                                });
+                                                if cursor_resp.clicked() {
                                                     trigger_goto = true;
                                                 }
                                             },
@@ -3146,9 +3428,22 @@ impl NoteStrikeApp {
         let mut do_replace_step = false;
         let mut do_replace_all = false;
         let mut refocus_replace = false;
+        let label_col_w = 56.0_f32;
 
         ui.horizontal_wrapped(|ui| {
-            let find_label = ui.label(RichText::new("Find").font(fonts::semibold(12.5)));
+            let find_label = if narrow {
+                ui.label(RichText::new("Find").font(fonts::semibold(12.5)))
+            } else {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_col_w, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(label_col_w);
+                        ui.label(RichText::new("Find").font(fonts::semibold(12.5)))
+                    },
+                )
+                .inner
+            };
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.ws.find.needle)
                     .desired_width(field_width)
@@ -3203,9 +3498,9 @@ impl NoteStrikeApp {
                 self.ws.find_step(true);
                 self.scroll_to_selection = true;
             }
-            ui.checkbox(&mut self.ws.find.options.match_case, "Match case");
-            ui.checkbox(&mut self.ws.find.options.whole_word, "Whole word");
-            ui.checkbox(&mut self.ws.find.options.wrap_around, "Wrap");
+            studio_checkbox(ui, p, &mut self.ws.find.options.match_case, "Match case");
+            studio_checkbox(ui, p, &mut self.ws.find.options.whole_word, "Whole word");
+            studio_checkbox(ui, p, &mut self.ws.find.options.wrap_around, "Wrap");
             if let Some(tab) = self.ws.active_tab()
                 && !self.ws.find.needle.is_empty()
             {
@@ -3258,7 +3553,19 @@ impl NoteStrikeApp {
         if self.ws.find.replace_visible {
             let replace_id = Id::new("notestrike-replace-input");
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label(RichText::new("Replace").font(fonts::semibold(12.5)));
+                let label = if narrow {
+                    ui.label(RichText::new("Replace").font(fonts::semibold(12.5)))
+                } else {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(label_col_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(label_col_w);
+                            ui.label(RichText::new("Replace").font(fonts::semibold(12.5)))
+                        },
+                    )
+                    .inner
+                };
                 let replace_resp = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.ws.find.replacement)
@@ -3818,9 +4125,9 @@ impl NoteStrikeApp {
                                 p.control
                             };
                             let stroke = if hovered || resp.has_focus() {
-                                Stroke::new(1.0, p.accent)
+                                Stroke::new(1.2, p.accent)
                             } else {
-                                Stroke::new(1.0, p.border)
+                                Stroke::new(1.0, p.control_border)
                             };
                             ui.painter().rect(
                                 rect,
@@ -4266,7 +4573,7 @@ impl NoteStrikeApp {
         let viewport = ctx.content_rect();
         // Account for Modal's 32px horizontal window_margin so outer frame stays in viewport.
         let modal_w = (viewport.width() - 56.0).clamp(210.0, 520.0);
-        let list_h = (viewport.height() - 160.0).clamp(90.0, 300.0);
+        let list_h = (viewport.height() - 165.0).clamp(80.0, 300.0);
 
         // Consume arrow/page/enter keys before TextEdit renders so egui's
         // directional focus navigation never pulls focus out of the search box.
@@ -4378,6 +4685,7 @@ impl NoteStrikeApp {
                                             Vec2::new(52.0, 18.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
+                                                ui.set_min_width(52.0);
                                                 ui.label(
                                                     RichText::new(item.category)
                                                         .font(fonts::semibold(11.0))
@@ -4458,7 +4766,7 @@ impl NoteStrikeApp {
         // viewports never clip any dialog horizontally or vertically.
         let viewport = ctx.content_rect();
         let modal_w = (viewport.width() - 56.0).clamp(210.0, 470.0);
-        let max_scroll_h = (viewport.height() - 150.0).clamp(80.0, 340.0);
+        let max_scroll_h = (viewport.height() - 185.0).clamp(64.0, 340.0);
 
         let prompt_id = Id::new("notestrike-prompt");
         let modal = egui::Modal::new(prompt_id)
@@ -4499,13 +4807,21 @@ impl NoteStrikeApp {
                         ))
                         .wrap(),
                     );
-                    for id in tabs {
-                        ui.horizontal(|ui| {
-                            ui.add_space(6.0);
-                            icons::inline(ui, icons::Icon::BulletDot, 10.0, p.accent);
-                            ui.add(egui::Label::new(title_of(&self.ws, *id)).truncate());
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("notestrike-unsaved-quit-scroll")
+                        .max_height(max_scroll_h.min(140.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_max_width((modal_w - 8.0).max(200.0));
+                            for id in tabs {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(6.0);
+                                    icons::inline(ui, icons::Icon::BulletDot, 10.0, p.accent);
+                                    ui.add(egui::Label::new(title_of(&self.ws, *id)).truncate());
+                                });
+                            }
                         });
-                    }
                     vec![
                         ("Save all", Answer::SaveAll),
                         ("Don't save", Answer::DiscardAll),
@@ -4620,7 +4936,9 @@ impl NoteStrikeApp {
                     );
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
+                        .id_salt("notestrike-recovery-scroll")
                         .max_height(max_scroll_h.min(180.0))
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_max_width((modal_w - 8.0).max(200.0));
                             for orphan in orphans {
@@ -4630,11 +4948,22 @@ impl NoteStrikeApp {
                                 } else {
                                     "reopen"
                                 };
-                                let location = e
-                                    .path
-                                    .as_ref()
-                                    .map(|path| path.display().to_string())
-                                    .unwrap_or_else(|| "not saved yet".into());
+                                let path_max_chars =
+                                    ((modal_w - 22.0) / 6.3).floor().clamp(24.0, 56.0) as usize;
+                                let (display_location, full_location) = match e.path.as_deref() {
+                                    Some(path) => {
+                                        let full = path.display().to_string();
+                                        let compact = path
+                                            .parent()
+                                            .filter(|dir| !dir.as_os_str().is_empty())
+                                            .map(|dir| compact_parent_path(dir, path_max_chars))
+                                            .unwrap_or_else(|| {
+                                                compact_parent_path(path, path_max_chars)
+                                            });
+                                        (compact, full)
+                                    }
+                                    None => ("not saved yet".into(), "not saved yet".into()),
+                                };
                                 ui.horizontal(|ui| {
                                     icons::inline(ui, icons::Icon::BulletDot, 10.0, p.accent);
                                     ui.add(
@@ -4648,13 +4977,13 @@ impl NoteStrikeApp {
                                 });
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&location)
+                                        RichText::new(&display_location)
                                             .font(fonts::mono(10.5))
                                             .color(p.weak_text),
                                     )
                                     .truncate(),
                                 )
-                                .on_hover_text(&location);
+                                .on_hover_text(&full_location);
                                 ui.add_space(2.0);
                             }
                         });
@@ -4731,7 +5060,9 @@ impl NoteStrikeApp {
                         .collect();
                     let is_tabular_shortcuts = !rows.is_empty() && rows.len() == body.lines().count();
                     egui::ScrollArea::vertical()
+                        .id_salt("notestrike-message-scroll")
                         .max_height(max_scroll_h)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_max_width((modal_w - 8.0).max(180.0));
                             if is_tabular_shortcuts {
@@ -4784,7 +5115,9 @@ impl NoteStrikeApp {
                     let compact_h = viewport.height() < 420.0;
                     let logo_side = if compact_h { 52.0 } else { 76.0 };
                     egui::ScrollArea::vertical()
-                        .max_height(max_scroll_h + 30.0)
+                        .id_salt("notestrike-about-scroll")
+                        .max_height((viewport.height() - 120.0).clamp(80.0, 380.0))
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_max_width(modal_w);
                             ui.vertical_centered(|ui| {
@@ -4840,33 +5173,40 @@ impl NoteStrikeApp {
 
             ui.add_space(10.0);
             let btn_min_w = if modal_w < 330.0 { 62.0 } else { 88.0 };
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (index, (label, value)) in buttons.iter().enumerate().rev() {
-                    let is_primary = index == 0;
-                    let enabled = !is_primary || primary_enabled;
-                    let button = if is_primary {
-                        egui::Button::new(
-                            RichText::new(*label)
-                                .font(fonts::semibold(13.0))
-                                .color(if enabled { p.text } else { p.weak_text }),
-                        )
-                        .fill(if enabled { p.accent_soft } else { p.control })
-                        .stroke(Stroke::new(
-                            1.2,
-                            if enabled { p.accent } else { p.border },
-                        ))
-                    } else {
-                        egui::Button::new(*label)
-                    };
-                    let response = ui.add_enabled(enabled, button.min_size(Vec2::new(btn_min_w, 30.0)));
-                    if is_primary && enabled && first_frame && !matches!(prompt, Prompt::GoToLine) {
-                        response.request_focus();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (index, (label, value)) in buttons.iter().enumerate().rev() {
+                        let is_primary = index == 0;
+                        let enabled = !is_primary || primary_enabled;
+                        let button = if is_primary {
+                            egui::Button::new(
+                                RichText::new(*label)
+                                    .font(fonts::semibold(13.0))
+                                    .color(if enabled { p.text } else { p.weak_text }),
+                            )
+                            .fill(if enabled { p.accent_soft } else { p.control })
+                            .stroke(Stroke::new(
+                                1.2,
+                                if enabled { p.accent } else { p.border },
+                            ))
+                        } else {
+                            egui::Button::new(*label)
+                        };
+                        let response =
+                            ui.add_enabled(enabled, button.min_size(Vec2::new(btn_min_w, 30.0)));
+                        if is_primary
+                            && enabled
+                            && first_frame
+                            && !matches!(prompt, Prompt::GoToLine)
+                        {
+                            response.request_focus();
+                        }
+                        if response.clicked() {
+                            answer = Some(*value);
+                        }
                     }
-                    if response.clicked() {
-                        answer = Some(*value);
-                    }
-                }
+                });
             });
         });
 
@@ -5079,6 +5419,102 @@ fn toggle_chip(
     resp
 }
 
+/// Crisp square desktop checkbox (`CornerRadius::same(3)`) with WCAG 1.4.11
+/// non-text contrast (`>= 3:1`) on the unchecked outline, Strike orange checked
+/// fill with high-contrast checkmark, focus ring, and AccessKit Checkbox state.
+fn studio_checkbox(
+    ui: &mut egui::Ui,
+    p: &palette::Palette,
+    checked: &mut bool,
+    label: &str,
+) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let font = FontId::proportional(12.5);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, p.text));
+    let box_side = 14.0_f32;
+    let gap = 6.0_f32;
+    let pad_x = 3.0_f32;
+    let total_w = pad_x + box_side + gap + galley.size().x + pad_x;
+    let total_h = 22.0_f32.max(galley.size().y + 4.0);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+
+    let hovered = resp.hovered();
+    let active = resp.is_pointer_button_down_on();
+    let focused = resp.has_focus();
+
+    if focused {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(4),
+            Stroke::new(1.5, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+
+    let box_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + pad_x + box_side * 0.5, rect.center().y),
+        Vec2::splat(box_side),
+    );
+    let (box_fill, box_stroke) = if *checked {
+        (
+            p.accent,
+            Stroke::new(1.25, if hovered || focused { p.text } else { p.accent }),
+        )
+    } else {
+        (
+            if active {
+                p.control_active
+            } else if hovered {
+                p.control_hover
+            } else {
+                p.control
+            },
+            Stroke::new(
+                1.25,
+                if hovered || focused {
+                    p.accent
+                } else {
+                    p.control_border
+                },
+            ),
+        )
+    };
+    ui.painter().rect(
+        box_rect,
+        CornerRadius::same(3),
+        box_fill,
+        box_stroke,
+        StrokeKind::Inside,
+    );
+
+    if *checked {
+        let check_fg = if dark { p.canvas } else { p.elevated };
+        let check_stroke = Stroke::new(1.85, check_fg);
+        let p1 = Pos2::new(box_rect.left() + 3.2, box_rect.center().y + 0.3);
+        let p2 = Pos2::new(box_rect.left() + 6.0, box_rect.center().y + 3.1);
+        let p3 = Pos2::new(box_rect.right() - 2.9, box_rect.center().y - 3.0);
+        ui.painter()
+            .add(Shape::line(vec![p1, p2, p3], check_stroke));
+    }
+
+    ui.painter().galley(
+        Pos2::new(
+            box_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.text,
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
+    });
+    resp
+}
+
 /// Paints an honest semantic sync indicator:
 /// - Warning issue -> amber filled dot
 /// - Unsaved dirty -> Strike orange filled dot
@@ -5163,6 +5599,24 @@ fn inspector_row(
     });
 }
 
+fn append_text_to_job(
+    job: &mut LayoutJob,
+    p: &palette::Palette,
+    text: &str,
+    size: f32,
+    bold_base: bool,
+    italic_base: bool,
+) {
+    let font = if bold_base {
+        fonts::bold(size)
+    } else if italic_base {
+        fonts::italic(size)
+    } else {
+        FontId::proportional(size)
+    };
+    job.append(text, 0.0, TextFormat::simple(font, p.text));
+}
+
 fn append_span_to_job(
     job: &mut LayoutJob,
     p: &palette::Palette,
@@ -5172,16 +5626,7 @@ fn append_span_to_job(
     italic_base: bool,
 ) {
     match span {
-        InlineSpan::Text(t) => {
-            let font = if bold_base {
-                fonts::bold(size)
-            } else if italic_base {
-                fonts::italic(size)
-            } else {
-                FontId::proportional(size)
-            };
-            job.append(t, 0.0, TextFormat::simple(font, p.text));
-        }
+        InlineSpan::Text(t) => append_text_to_job(job, p, t, size, bold_base, italic_base),
         InlineSpan::Bold(t) => {
             job.append(t, 0.0, TextFormat::simple(fonts::bold(size), p.text));
         }
@@ -5191,7 +5636,7 @@ fn append_span_to_job(
         InlineSpan::Code(c) => {
             let mut fmt = TextFormat::simple(fonts::mono((size - 1.0).max(11.0)), p.accent_text);
             fmt.background = p.control;
-            job.append(&format!(" {c} "), 0.0, fmt);
+            job.append(&format!("\u{2009}{c}\u{2009}"), 0.0, fmt);
         }
         InlineSpan::Link { .. } | InlineSpan::WikiLink(_) => {}
     }
@@ -5219,10 +5664,14 @@ fn render_spans_inner(
         return;
     }
 
-    // Coalesce contiguous text/bold/italic/code runs into LayoutJobs with tight
-    // horizontal spacing around interactive links and [[WikiLink]] chips.
+    let is_interactive =
+        |s: &InlineSpan| matches!(s, InlineSpan::Link { .. } | InlineSpan::WikiLink(_));
+
+    // Coalesce contiguous text/bold/italic/code runs into LayoutJobs and trim a
+    // single redundant boundary space next to interactive chips so horizontal
+    // wrapping flows with natural single-space rhythm.
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
         ui.spacing_mut().button_padding = Vec2::new(6.0, 1.5);
         let mut run = LayoutJob::default();
         let flush = |ui: &mut egui::Ui, job: &mut LayoutJob| {
@@ -5230,7 +5679,7 @@ fn render_spans_inner(
                 ui.add(egui::Label::new(std::mem::take(job)).wrap());
             }
         };
-        for span in spans {
+        for (idx, span) in spans.iter().enumerate() {
             match span {
                 InlineSpan::Link { label, url } => {
                     flush(ui, &mut run);
@@ -5253,6 +5702,20 @@ fn render_spans_inner(
                         .clicked()
                     {
                         *follow_wiki = Some(target.clone());
+                    }
+                }
+                InlineSpan::Text(t) => {
+                    let prev_chip = idx > 0 && is_interactive(&spans[idx - 1]);
+                    let next_chip = idx + 1 < spans.len() && is_interactive(&spans[idx + 1]);
+                    let mut text = t.as_str();
+                    if prev_chip && let Some(rest) = text.strip_prefix(' ') {
+                        text = rest;
+                    }
+                    if next_chip && let Some(rest) = text.strip_suffix(' ') {
+                        text = rest;
+                    }
+                    if !text.is_empty() {
+                        append_text_to_job(&mut run, p, text, size, bold_base, italic_base);
                     }
                 }
                 other => append_span_to_job(&mut run, p, other, size, bold_base, italic_base),
@@ -5307,6 +5770,9 @@ impl eframe::App for NoteStrikeApp {
             }
         }
 
+        let viewport_width = ui.max_rect().width();
+        self.last_viewport_width = viewport_width;
+
         self.handle_shortcuts(&ctx);
         let (zoom_scale, ui_zoom) = self.apply_zoom(&ctx);
 
@@ -5316,7 +5782,8 @@ impl eframe::App for NoteStrikeApp {
         }
 
         let p = palette::for_dark(ui.visuals().dark_mode);
-        let can_show_sidebar = ui.max_rect().width() >= SIDEBAR_MIN_VIEWPORT_WIDTH;
+        let can_show_sidebar = viewport_width >= SIDEBAR_MIN_VIEWPORT_WIDTH;
+        let can_show_preview = viewport_width >= PREVIEW_MIN_VIEWPORT_WIDTH;
 
         // 1. Top Studio Header & Menu Bar
         egui::Panel::top("notestrike-header")
@@ -5326,7 +5793,9 @@ impl eframe::App for NoteStrikeApp {
                     .stroke(Stroke::new(1.0, p.border))
                     .inner_margin(Margin::symmetric(10, 5)),
             )
-            .show(ui, |ui| self.studio_header(ui, can_show_sidebar));
+            .show(ui, |ui| {
+                self.studio_header(ui, can_show_sidebar, can_show_preview)
+            });
 
         // 2. Bottom Telemetry Status Bar
         if self.ws.settings.status_bar {
@@ -5400,7 +5869,6 @@ impl eframe::App for NoteStrikeApp {
         }
 
         // 7. Resizable Right Markdown Split Preview (when enabled)
-        let can_show_preview = ui.max_rect().width() >= 640.0;
         if can_show_preview && self.ws.settings.markdown_preview {
             egui::Panel::right("notestrike-preview")
                 .resizable(true)
@@ -6190,13 +6658,18 @@ mod tests {
                 assert!(ratio >= 4.5, "{theme:?}: {what} contrast {ratio:.2} < 4.5");
             }
             // WCAG 2.1 AA 1.4.11 Non-Text Contrast (>= 3.0:1 for controls & borders)
+            let check_fg = if theme == egui::Theme::Dark {
+                p.canvas
+            } else {
+                p.elevated
+            };
             let ui_pairs = [
                 ("banner warning icon", p.warn_icon, p.notice_bg),
                 ("strike accent on canvas", p.accent, p.canvas),
                 ("strike accent on panel", p.accent, p.panel),
                 ("strike accent on elevated", p.accent, p.elevated),
                 (
-                    "control border on elevated (checkboxes)",
+                    "control border on elevated (checkboxes, empty quick actions, active segment)",
                     p.control_border,
                     p.elevated,
                 ),
@@ -6205,6 +6678,11 @@ mod tests {
                     "control border on control fill",
                     p.control_border,
                     p.control,
+                ),
+                (
+                    "checked studio checkbox checkmark on accent",
+                    check_fg,
+                    p.accent,
                 ),
             ];
             for (what, fg, bg) in ui_pairs {

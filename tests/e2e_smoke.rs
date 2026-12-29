@@ -608,6 +608,36 @@ fn e2e_drag_drop_zoom_alt_mnemonics_and_accesskit_labels() {
         );
         run_frame(&mut app, &ctx, [1120.0, 720.0], vec![], vec![], false);
     }
+    // Verify Preview chip dead-band fix (630px < 640px): Preview chip is hidden
+    // and toggling via Ctrl+Shift+M emits an honest widen-window status message.
+    app.ws.settings.markdown_preview = false;
+    let narrow_out = run_frame(&mut app, &ctx, [630.0, 600.0], vec![], vec![], false);
+    let narrow_labels: Vec<String> = narrow_out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit tree should be emitted at 630px")
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    assert!(
+        !narrow_labels.iter().any(|l| l == "Preview"),
+        "Preview toggle chip must stay hidden below 640px; got {narrow_labels:?}"
+    );
+    run_frame(
+        &mut app,
+        &ctx,
+        [630.0, 600.0],
+        vec![key_shortcut(keys::TOGGLE_PREVIEW)],
+        vec![],
+        false,
+    );
+    assert!(app.ws.settings.markdown_preview);
+    assert!(
+        app.ws.status.contains("640 px"),
+        "Expected honest widen-window status when toggling Preview below 640px, got {:?}",
+        app.ws.status
+    );
 }
 
 #[test]
@@ -640,19 +670,39 @@ fn e2e_compact_and_min_viewport_modals_never_clip() {
             Box::new(Script::default()),
             None,
         );
-        let modal_prompts = vec![
-            Prompt::Recovery {
-                orphans: vec![long_orphan.clone()],
-            },
-            Prompt::About,
-            Prompt::GoToLine,
-            Prompt::Message {
-                title: "Keyboard shortcuts".into(),
-                body: keys::help_text(),
-            },
-        ];
+        // Create 8 dirty tabs to verify UnsavedOnQuit ScrollArea stays inside 360x300
+        let mut dirty_ids = Vec::new();
+        for idx in 0..8 {
+            if idx > 0 {
+                app.ws.new_tab();
+            }
+            let tab = app.ws.active_tab_mut().unwrap();
+            tab.text = format!("Unsaved draft #{idx}");
+            tab.revision += 1;
+            dirty_ids.push(tab.id);
+        }
 
-        for prompt in modal_prompts {
+        for (label, prompt) in [
+            (
+                "Recovery",
+                Prompt::Recovery {
+                    orphans: vec![long_orphan.clone()],
+                },
+            ),
+            (
+                "UnsavedOnQuit(8)",
+                Prompt::UnsavedOnQuit { tabs: dirty_ids },
+            ),
+            ("About", Prompt::About),
+            ("GoToLine", Prompt::GoToLine),
+            (
+                "KeyboardShortcuts",
+                Prompt::Message {
+                    title: "Keyboard shortcuts".into(),
+                    body: keys::help_text(),
+                },
+            ),
+        ] {
             app.ws.prompts.clear();
             app.ws.prompts.push_back(prompt);
             // Run two frames so egui settles auto-sized modal area rect
@@ -663,7 +713,13 @@ fn e2e_compact_and_min_viewport_modals_never_clip() {
             let rect = modal_rect.expect("prompt modal rect should be registered");
             assert!(
                 rect.left() >= -0.5 && rect.right() <= size[0] + 0.5,
-                "Modal clipped horizontally at {}x{}: rect={rect:?}",
+                "Modal {label} clipped horizontally at {}x{}: rect={rect:?}",
+                size[0],
+                size[1]
+            );
+            assert!(
+                rect.top() >= -0.5 && rect.bottom() <= size[1] + 0.5,
+                "Modal {label} clipped vertically at {}x{}: rect={rect:?}",
                 size[0],
                 size[1]
             );
@@ -680,6 +736,12 @@ fn e2e_compact_and_min_viewport_modals_never_clip() {
         assert!(
             pal_rect.left() >= -0.5 && pal_rect.right() <= size[0] + 0.5,
             "Command palette clipped horizontally at {}x{}: rect={pal_rect:?}",
+            size[0],
+            size[1]
+        );
+        assert!(
+            pal_rect.top() >= -0.5 && pal_rect.bottom() <= size[1] + 0.5,
+            "Command palette clipped vertically at {}x{}: rect={pal_rect:?}",
             size[0],
             size[1]
         );
