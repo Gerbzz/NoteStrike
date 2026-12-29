@@ -1,41 +1,47 @@
-//! egui/eframe front end for NoteStrike (2026 PWDS Strike Studio edition).
+//! egui/eframe front end for NoteStrike (PWDS Strike Studio edition).
 //!
-//! All document, encoding, line-ending, search, and crash-recovery logic lives
-//! in [`crate::workspace`] and its sibling modules. This module renders the
-//! desktop studio shell:
+//! All document, encoding, line-ending, search, Markdown, and crash-recovery
+//! logic lives in [`crate::workspace`] and its sibling modules. This module
+//! renders the desktop studio shell:
 //!
-//! - Top studio command bar (geometric brand mark, menus, path breadcrumb,
-//!   quick toggles, and Command Palette trigger)
-//! - Resizable, collapsible left workspace sidebar (Open Documents, Recent
-//!   Files, and live Document Inspector)
-//! - Document tab deck with Strike orange active indicator and modified badges
-//! - Structured diagnostic notice banner (encoding damage, external edits,
-//!   read-only status, mixed line endings)
-//! - Find & Replace bar with live match counts and inline editor match tinting
-//! - Central monospace editor with synchronized line-number gutter, active-line
-//!   highlight band, and non-intrusive empty-document quick actions
-//! - Searchable Command Palette (`Ctrl+Shift+P` / `F1`) and modal prompts
-//! - Bottom telemetry status bar
+//! - Top studio command bar (brand mark, Alt-accessible menus, clickable parent
+//!   folder breadcrumb, quick toggles, and Command Palette trigger)
+//! - Resizable, collapsible 3-tab Workspace Sidebar (`Files`, `Outline`, `Info`)
+//! - Document tab deck with Strike orange active indicator and honest sync states
+//! - Structured diagnostic notice banner with crisp vector warning icons
+//! - Find & Replace bar with high-contrast controls, Enter-in-Replace, and
+//!   undo-safe replacements
+//! - Central monospace editor with memoized line-number gutter, active-line
+//!   band, right-click context menu, and interactive empty-state quick actions
+//! - Live Markdown split preview with real Bold/Italic weights, LayoutJob inline
+//!   typography, vector task checkboxes, selectable code blocks, and Copy action
+//! - Searchable Command Palette (`Ctrl+Shift+P` / `F1`) with full keyboard
+//!   scroll-into-view and aligned category columns
+//! - Viewport-clamped modal prompts and tabular-numeral telemetry status bar
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Id, Key, KeyboardShortcut, Layout, Margin,
-    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextBuffer, Vec2, ViewportCommand,
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Key, KeyboardShortcut,
+    Layout, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextBuffer, Vec2,
+    ViewportCommand,
 };
+use egui::epaint::Shadow;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_edit::TextEditState;
 
-use crate::document::human_size;
+use crate::document::{self, DiskSnapshot, DiskState, human_size};
 use crate::encoding::TextEncoding;
 use crate::eol::LineEnding;
-use crate::markdown::{self, InlineSpan, MdBlock};
-use crate::search;
+use crate::markdown::{self, FolderNote, Heading, InlineSpan, MdBlock};
+use crate::search::{self, FindOptions};
 use crate::workspace::{
-    Answer, ExternalState, FileDialogs, Prompt, Settings, ThemeChoice, Workspace,
+    Answer, DISK_CHECK_INTERVAL, ExternalState, FileDialogs, Prompt, Settings, ThemeChoice,
+    Workspace,
 };
 
 pub const APP_NAME: &str = "NoteStrike";
@@ -75,6 +81,24 @@ impl FileDialogs for NativeDialogs {
     fn pick_folder(&mut self, title: &str) -> Option<PathBuf> {
         rfd::FileDialog::new().set_title(title).pick_folder()
     }
+}
+
+/// Active view inside the distilled Workspace Sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarTab {
+    #[default]
+    Files,
+    Outline,
+    Info,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopMenu {
+    File,
+    Edit,
+    Format,
+    View,
+    Help,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +154,96 @@ struct PaletteItem {
     shortcut: String,
 }
 
+type DocCacheKey = (u64, u64, usize, Option<u8>, Option<u8>);
+
+/// Memoized per-tab document metrics and parsed Markdown AST so idle frames
+/// perform zero O(N) text scans or Markdown re-parses.
+#[derive(Default)]
+struct DocCache {
+    key: Option<DocCacheKey>,
+    line_count: usize,
+    word_count: usize,
+    char_count: usize,
+    line_starts: Vec<usize>,
+    headings: Vec<Heading>,
+    wikilinks: Vec<String>,
+    md_blocks: Option<Vec<MdBlock>>,
+    match_key: Option<(u64, u64, usize, String, FindOptions)>,
+    match_count: usize,
+}
+
+impl DocCache {
+    fn key_for(tab_id: u64, revision: u64, text: &str) -> DocCacheKey {
+        let bytes = text.as_bytes();
+        (
+            tab_id,
+            revision,
+            bytes.len(),
+            bytes.first().copied(),
+            bytes.last().copied(),
+        )
+    }
+
+    fn ensure(&mut self, tab_id: u64, revision: u64, text: &str) {
+        let key = Self::key_for(tab_id, revision, text);
+        if self.key == Some(key) {
+            return;
+        }
+        let mut line_starts = vec![0usize];
+        let mut char_count = 0usize;
+        for ch in text.chars() {
+            char_count += 1;
+            if ch == '\n' {
+                line_starts.push(char_count);
+            }
+        }
+        self.key = Some(key);
+        self.line_count = line_starts.len();
+        self.word_count = search::word_count(text);
+        self.char_count = char_count;
+        self.line_starts = line_starts;
+        self.headings = markdown::extract_headings(text);
+        self.wikilinks = markdown::extract_wikilinks(text);
+        self.md_blocks = None;
+    }
+
+    fn line_col(&self, char_index: usize) -> (usize, usize) {
+        if self.line_starts.is_empty() {
+            return (1, 1);
+        }
+        let idx = self
+            .line_starts
+            .partition_point(|&start| start <= char_index)
+            .saturating_sub(1);
+        let start = self.line_starts[idx];
+        (idx + 1, char_index.saturating_sub(start) + 1)
+    }
+
+    fn md_blocks(&mut self, text: &str) -> &[MdBlock] {
+        self.md_blocks
+            .get_or_insert_with(|| markdown::parse_blocks(text))
+    }
+
+    fn match_count(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        text: &str,
+        needle: &str,
+        options: FindOptions,
+    ) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        let key = (tab_id, revision, text.len(), needle.to_owned(), options);
+        if self.match_key.as_ref() != Some(&key) {
+            self.match_count = search::count_matches(text, needle, options);
+            self.match_key = Some(key);
+        }
+        self.match_count
+    }
+}
+
 /// One-shot capture of the rendered window (for documentation screenshots
 /// produced by the real app, not mockups).
 struct CaptureOnce {
@@ -140,6 +254,8 @@ struct CaptureOnce {
     requested: bool,
 }
 
+type DiskCheckResults = Vec<(u64, DiskState, Option<DiskSnapshot>)>;
+
 pub struct NoteStrikeApp {
     pub ws: Workspace,
     dialogs: Box<dyn FileDialogs>,
@@ -147,18 +263,26 @@ pub struct NoteStrikeApp {
     saved_settings: Settings,
     applied_theme: Option<ThemeChoice>,
     setup_done: bool,
+    heading_font_applied: bool,
     logo: Option<egui::TextureHandle>,
-    pwds_logo: Option<egui::TextureHandle>,
+    pwds_logo_mask: Option<egui::TextureHandle>,
+    sidebar_tab: SidebarTab,
     goto_input: String,
     folder_filter: String,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
     palette_focus_input: bool,
+    palette_scroll_to_selected: bool,
+    open_menu_request: Option<TopMenu>,
     clipboard_request: Option<ClipboardOp>,
     focus_editor: bool,
     scroll_to_selection: bool,
     prompt_signature: Option<(usize, std::mem::Discriminant<Prompt>)>,
+    doc_cache: DocCache,
+    folder_scan_rx: Option<Receiver<(PathBuf, Vec<FolderNote>)>>,
+    disk_check_rx: Option<Receiver<DiskCheckResults>>,
+    last_disk_poll: Option<Instant>,
     capture: Option<CaptureOnce>,
     closing: bool,
 }
@@ -166,6 +290,8 @@ pub struct NoteStrikeApp {
 const BASE_FONT_SIZE: f32 = 14.0;
 const SIDEBAR_MIN_VIEWPORT_WIDTH: f32 = 680.0;
 const MAX_HIGHLIGHTED_MATCHES: usize = 2048;
+const MAX_SIDEBAR_FOLDER_FILES: usize = 60;
+const MAX_OUTLINE_HEADINGS: usize = 80;
 
 /// Platform-aware keyboard shortcuts. `Modifiers::COMMAND` maps to `Ctrl` on
 /// Windows/Linux and `Cmd` on macOS.
@@ -238,12 +364,13 @@ pub mod keys {
         if IS_MAC { "Cmd+Q" } else { "Alt+F4" }
     }
 
-    pub fn help_text() -> String {
+    pub fn help_rows() -> Vec<(String, &'static str)> {
         let l = label;
         let mut rows = vec![
             (l(COMMAND_PALETTE), "Open command palette"),
             (format!("{} / {}", l(NEW_TAB), l(NEW_TAB_ALT)), "New tab"),
             (l(OPEN), "Open file"),
+            (l(OPEN_FOLDER), "Open folder workspace"),
             (l(SAVE), "Save"),
             (l(SAVE_AS), "Save as"),
             (l(CLOSE_TAB), "Close tab"),
@@ -268,7 +395,6 @@ pub mod keys {
         rows.push((l(GO_TO_LINE), "Go to line"));
         rows.push((l(TOGGLE_SIDEBAR), "Toggle workspace sidebar"));
         rows.push((l(TOGGLE_PREVIEW), "Toggle Markdown split preview"));
-        rows.push((l(OPEN_FOLDER), "Open folder workspace"));
         rows.push((l(TOGGLE_LINE_NUMBERS), "Toggle line numbers"));
         rows.push((l(TOGGLE_WRAP), "Toggle word wrap"));
         rows.push((
@@ -277,7 +403,12 @@ pub mod keys {
         ));
         rows.push(("Esc".into(), "Close find bar, palette, or dialog"));
         rows.push((quit_label().into(), "Exit"));
-        rows.iter()
+        rows
+    }
+
+    pub fn help_text() -> String {
+        help_rows()
+            .into_iter()
             .map(|(keys, action)| format!("{keys}\t{action}"))
             .collect::<Vec<_>>()
             .join("\n")
@@ -292,10 +423,81 @@ pub fn theme_preference(choice: ThemeChoice) -> egui::ThemePreference {
     }
 }
 
+/// Typography weight helpers backed by real OS font faces registered in
+/// [`configure_fonts`]. Falls back cleanly to proportional/monospace during a
+/// single bootstrap frame if fonts were registered mid-pass.
+mod fonts {
+    use std::cell::Cell;
+
+    use eframe::egui::{FontFamily, FontId};
+
+    pub const SEMIBOLD: &str = "SemiBold";
+    pub const BOLD: &str = "Bold";
+    pub const ITALIC: &str = "Italic";
+    pub const MONO_BOLD: &str = "MonoBold";
+
+    thread_local! {
+        static READY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn set_ready(ready: bool) {
+        READY.with(|cell| cell.set(ready));
+    }
+
+    pub fn is_ready() -> bool {
+        READY.with(Cell::get)
+    }
+
+    pub fn semibold(size: f32) -> FontId {
+        if is_ready() {
+            FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+        } else {
+            FontId::proportional(size)
+        }
+    }
+
+    pub fn bold(size: f32) -> FontId {
+        if is_ready() {
+            FontId::new(size, FontFamily::Name(BOLD.into()))
+        } else {
+            FontId::proportional(size)
+        }
+    }
+
+    pub fn italic(size: f32) -> FontId {
+        if is_ready() {
+            FontId::new(size, FontFamily::Name(ITALIC.into()))
+        } else {
+            FontId::proportional(size)
+        }
+    }
+
+    pub fn mono(size: f32) -> FontId {
+        FontId::monospace(size)
+    }
+
+    pub fn mono_bold(size: f32) -> FontId {
+        if is_ready() {
+            FontId::new(size, FontFamily::Name(MONO_BOLD.into()))
+        } else {
+            FontId::monospace(size)
+        }
+    }
+}
+
 /// Cohesive PWDS Strike Studio design tokens.
-/// Dark Studio uses `#111318` canvas, `#181B22` workspace chrome, `#1F242E`
-/// elevated surfaces, and `#F97316` Strike orange accents. Every foreground/
-/// background pair is verified against WCAG AA in unit tests.
+///
+/// - **Strike Obsidian Studio (Dark):** Deep warm-ink obsidian canvas
+///   (`#0F1218`), layered slate-obsidian chrome (`#161A22` / `#1D232F`),
+///   high-contrast control outlines (`#73809C`, >= 3:1 WCAG 1.4.11), and
+///   Strike Orange (`#F97316`) focal accents.
+/// - **Warm Paper-Ink Daylight Studio (Light):** Archival warm paper canvas
+///   (`#FDFBF7`), linen studio chrome (`#EFEAE0` / `#FFFDF9`), umber-slate
+///   control outlines (`#746B5E`, >= 3:1 WCAG 1.4.11), and burnt-ember accents
+///   (`#C2410C` / `#9A3412`).
+///
+/// Every foreground/background pair and non-text UI control border is verified
+/// against WCAG 2.1 AA in unit tests.
 pub mod palette {
     use eframe::egui::{Color32, Theme};
 
@@ -309,6 +511,7 @@ pub mod palette {
         pub control_hover: Color32,
         pub control_active: Color32,
         pub border: Color32,
+        pub control_border: Color32,
         pub text: Color32,
         pub editor_text: Color32,
         pub weak_text: Color32,
@@ -325,22 +528,24 @@ pub mod palette {
         pub notice_text: Color32,
         pub warn_icon: Color32,
         pub selection_bg: Color32,
+        pub shadow: Color32,
     }
 
     pub const DARK: Palette = Palette {
-        canvas: Color32::from_rgb(0x11, 0x13, 0x18),
-        gutter_bg: Color32::from_rgb(0x14, 0x17, 0x1E),
-        active_line_bg: Color32::from_rgb(0x18, 0x1C, 0x25),
-        panel: Color32::from_rgb(0x18, 0x1B, 0x22),
-        elevated: Color32::from_rgb(0x1F, 0x24, 0x2E),
-        control: Color32::from_rgb(0x23, 0x29, 0x36),
-        control_hover: Color32::from_rgb(0x2C, 0x33, 0x44),
-        control_active: Color32::from_rgb(0x34, 0x3D, 0x52),
-        border: Color32::from_rgb(0x2A, 0x30, 0x3D),
-        text: Color32::from_rgb(0xF1, 0xF5, 0xF9),
-        editor_text: Color32::from_rgb(0xE8, 0xEE, 0xF6),
-        weak_text: Color32::from_rgb(0xA3, 0xAD, 0xBF),
-        gutter_text: Color32::from_rgb(0x7B, 0x87, 0x9E),
+        canvas: Color32::from_rgb(0x0F, 0x12, 0x18),
+        gutter_bg: Color32::from_rgb(0x13, 0x17, 0x20),
+        active_line_bg: Color32::from_rgb(0x19, 0x1F, 0x2B),
+        panel: Color32::from_rgb(0x16, 0x1A, 0x22),
+        elevated: Color32::from_rgb(0x1D, 0x23, 0x2F),
+        control: Color32::from_rgb(0x24, 0x2B, 0x3A),
+        control_hover: Color32::from_rgb(0x2E, 0x37, 0x4B),
+        control_active: Color32::from_rgb(0x38, 0x43, 0x5B),
+        border: Color32::from_rgb(0x2C, 0x34, 0x46),
+        control_border: Color32::from_rgb(0x73, 0x80, 0x9C),
+        text: Color32::from_rgb(0xF2, 0xF4, 0xF8),
+        editor_text: Color32::from_rgb(0xEB, 0xF0, 0xF7),
+        weak_text: Color32::from_rgb(0xA6, 0xB0, 0xC3),
+        gutter_text: Color32::from_rgb(0x7E, 0x8A, 0xA3),
         accent: Color32::from_rgb(0xF9, 0x73, 0x16),
         accent_text: Color32::from_rgb(0xFB, 0x92, 0x3C),
         accent_soft: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 36),
@@ -348,39 +553,42 @@ pub mod palette {
         ok_dot: Color32::from_rgb(0x22, 0xC5, 0x5E),
         warn_text: Color32::from_rgb(0xFB, 0xBF, 0x24),
         error_text: Color32::from_rgb(0xF8, 0x71, 0x71),
-        notice_bg: Color32::from_rgb(0x24, 0x1B, 0x12),
-        notice_border: Color32::from_rgb(0xB4, 0x53, 0x09),
-        notice_text: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+        notice_bg: Color32::from_rgb(0x24, 0x1A, 0x10),
+        notice_border: Color32::from_rgb(0xC2, 0x5E, 0x0A),
+        notice_text: Color32::from_rgb(0xFA, 0xF5, 0xEF),
         warn_icon: Color32::from_rgb(0xFB, 0x92, 0x3C),
-        selection_bg: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 76),
+        selection_bg: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 74),
+        shadow: Color32::from_rgba_unmultiplied_const(0x04, 0x06, 0x0A, 130),
     };
 
     pub const LIGHT: Palette = Palette {
-        canvas: Color32::WHITE,
-        gutter_bg: Color32::from_rgb(0xF8, 0xFA, 0xFC),
-        active_line_bg: Color32::from_rgb(0xFF, 0xF7, 0xED),
-        panel: Color32::from_rgb(0xF3, 0xF4, 0xF6),
-        elevated: Color32::WHITE,
-        control: Color32::from_rgb(0xE5, 0xE7, 0xEB),
-        control_hover: Color32::from_rgb(0xD1, 0xD5, 0xDB),
-        control_active: Color32::from_rgb(0xC4, 0xC9, 0xD4),
-        border: Color32::from_rgb(0xD1, 0xD5, 0xDB),
-        text: Color32::from_rgb(0x11, 0x18, 0x27),
-        editor_text: Color32::from_rgb(0x0F, 0x17, 0x2A),
-        weak_text: Color32::from_rgb(0x47, 0x55, 0x69),
-        gutter_text: Color32::from_rgb(0x64, 0x74, 0x8B),
-        accent: Color32::from_rgb(0xEA, 0x58, 0x0C),
+        canvas: Color32::from_rgb(0xFD, 0xFB, 0xF7),
+        gutter_bg: Color32::from_rgb(0xF5, 0xF0, 0xE6),
+        active_line_bg: Color32::from_rgb(0xFB, 0xF0, 0xE2),
+        panel: Color32::from_rgb(0xEF, 0xEA, 0xE0),
+        elevated: Color32::from_rgb(0xFF, 0xFD, 0xF9),
+        control: Color32::from_rgb(0xE6, 0xDF, 0xD2),
+        control_hover: Color32::from_rgb(0xDB, 0xD2, 0xC2),
+        control_active: Color32::from_rgb(0xCF, 0xC4, 0xB0),
+        border: Color32::from_rgb(0xD2, 0xC8, 0xB6),
+        control_border: Color32::from_rgb(0x6E, 0x65, 0x58),
+        text: Color32::from_rgb(0x1B, 0x19, 0x16),
+        editor_text: Color32::from_rgb(0x16, 0x14, 0x12),
+        weak_text: Color32::from_rgb(0x52, 0x4B, 0x42),
+        gutter_text: Color32::from_rgb(0x5F, 0x57, 0x4D),
+        accent: Color32::from_rgb(0xC2, 0x41, 0x0C),
         accent_text: Color32::from_rgb(0x9A, 0x34, 0x12),
-        accent_soft: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 28),
-        match_bg: Color32::from_rgba_unmultiplied_const(0xFB, 0x92, 0x3C, 72),
-        ok_dot: Color32::from_rgb(0x14, 0x7A, 0x38),
+        accent_soft: Color32::from_rgba_unmultiplied_const(0xC2, 0x41, 0x0C, 26),
+        match_bg: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 62),
+        ok_dot: Color32::from_rgb(0x15, 0x70, 0x3A),
         warn_text: Color32::from_rgb(0x9A, 0x34, 0x12),
         error_text: Color32::from_rgb(0xB9, 0x1C, 0x1C),
-        notice_bg: Color32::from_rgb(0xFF, 0xF7, 0xED),
-        notice_border: Color32::from_rgb(0xF9, 0x73, 0x16),
-        notice_text: Color32::from_rgb(0x1E, 0x29, 0x3B),
-        warn_icon: Color32::from_rgb(0xC2, 0x41, 0x0C),
-        selection_bg: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 54),
+        notice_bg: Color32::from_rgb(0xFD, 0xF3, 0xE3),
+        notice_border: Color32::from_rgb(0xD9, 0x77, 0x06),
+        notice_text: Color32::from_rgb(0x29, 0x1E, 0x12),
+        warn_icon: Color32::from_rgb(0xB4, 0x53, 0x09),
+        selection_bg: Color32::from_rgba_unmultiplied_const(0xC2, 0x41, 0x0C, 48),
+        shadow: Color32::from_rgba_unmultiplied_const(0x20, 0x18, 0x10, 44),
     };
 
     pub fn for_theme(theme: Theme) -> &'static Palette {
@@ -389,6 +597,283 @@ pub mod palette {
 
     pub fn for_dark(dark: bool) -> &'static Palette {
         if dark { &DARK } else { &LIGHT }
+    }
+}
+
+/// Uniform-stroke vector icon primitives rendered via [`egui::Painter`].
+/// Replaces all raw Unicode symbol glyphs so every icon matches stroke weight,
+/// optical centering, and theme contrast cleanly across OSes.
+mod icons {
+    use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+
+    use super::palette::Palette;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Icon {
+        Close,
+        Plus,
+        ChevronUp,
+        ChevronDown,
+        Warning,
+        CheckBox { checked: bool },
+        BulletDot,
+        Copy,
+        Folder,
+        File,
+        Command,
+    }
+
+    pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+        let c = rect.center();
+        let s = rect.width().min(rect.height());
+        let stroke = Stroke::new(1.5, color);
+        match icon {
+            Icon::Close => {
+                let d = s * 0.27;
+                painter.line_segment(
+                    [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                    stroke,
+                );
+            }
+            Icon::Plus => {
+                let d = s * 0.30;
+                painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], stroke);
+                painter.line_segment([Pos2::new(c.x, c.y - d), Pos2::new(c.x, c.y + d)], stroke);
+            }
+            Icon::ChevronUp => {
+                let dx = s * 0.28;
+                let dy = s * 0.16;
+                painter.line_segment(
+                    [Pos2::new(c.x - dx, c.y + dy), Pos2::new(c.x, c.y - dy)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x, c.y - dy), Pos2::new(c.x + dx, c.y + dy)],
+                    stroke,
+                );
+            }
+            Icon::ChevronDown => {
+                let dx = s * 0.28;
+                let dy = s * 0.16;
+                painter.line_segment(
+                    [Pos2::new(c.x - dx, c.y - dy), Pos2::new(c.x, c.y + dy)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x, c.y + dy), Pos2::new(c.x + dx, c.y - dy)],
+                    stroke,
+                );
+            }
+            Icon::Warning => {
+                let top = Pos2::new(c.x, c.y - s * 0.36);
+                let bl = Pos2::new(c.x - s * 0.38, c.y + s * 0.32);
+                let br = Pos2::new(c.x + s * 0.38, c.y + s * 0.32);
+                painter.line_segment([top, br], stroke);
+                painter.line_segment([br, bl], stroke);
+                painter.line_segment([bl, top], stroke);
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x, c.y - s * 0.11),
+                        Pos2::new(c.x, c.y + s * 0.10),
+                    ],
+                    Stroke::new(1.5, color),
+                );
+                painter.circle_filled(Pos2::new(c.x, c.y + s * 0.21), 1.0, color);
+            }
+            Icon::CheckBox { checked } => {
+                let half = s * 0.36;
+                let box_rect = Rect::from_center_size(c, Vec2::splat(half * 2.0));
+                painter.rect(
+                    box_rect,
+                    CornerRadius::same(3),
+                    Color32::TRANSPARENT,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+                if checked {
+                    let p1 = Pos2::new(c.x - half * 0.52, c.y + half * 0.04);
+                    let p2 = Pos2::new(c.x - half * 0.12, c.y + half * 0.44);
+                    let p3 = Pos2::new(c.x + half * 0.56, c.y - half * 0.40);
+                    painter.line_segment([p1, p2], stroke);
+                    painter.line_segment([p2, p3], stroke);
+                }
+            }
+            Icon::BulletDot => {
+                painter.circle_filled(c, (s * 0.18).max(2.2), color);
+            }
+            Icon::Copy => {
+                let w = s * 0.46;
+                let h = s * 0.54;
+                let back =
+                    Rect::from_min_size(Pos2::new(c.x - w * 0.72, c.y - h * 0.68), Vec2::new(w, h));
+                let front =
+                    Rect::from_min_size(Pos2::new(c.x - w * 0.24, c.y - h * 0.30), Vec2::new(w, h));
+                painter.rect(
+                    back,
+                    CornerRadius::same(2),
+                    Color32::TRANSPARENT,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+                painter.rect(
+                    front,
+                    CornerRadius::same(2),
+                    Color32::TRANSPARENT,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+            Icon::Folder => {
+                let w = s * 0.74;
+                let h = s * 0.54;
+                let left = c.x - w * 0.5;
+                let top = c.y - h * 0.42;
+                let right = left + w;
+                let bottom = top + h;
+                let tab_w = w * 0.42;
+                let tab_h = h * 0.24;
+                let pts = [
+                    Pos2::new(left, top + tab_h),
+                    Pos2::new(left, top),
+                    Pos2::new(left + tab_w, top),
+                    Pos2::new(left + tab_w + tab_h, top + tab_h),
+                    Pos2::new(right, top + tab_h),
+                    Pos2::new(right, bottom),
+                    Pos2::new(left, bottom),
+                    Pos2::new(left, top + tab_h),
+                ];
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]], stroke);
+                }
+            }
+            Icon::File => {
+                let w = s * 0.58;
+                let h = s * 0.72;
+                let fold = s * 0.19;
+                let left = c.x - w * 0.5;
+                let right = left + w;
+                let top = c.y - h * 0.5;
+                let bottom = top + h;
+                let pts = [
+                    Pos2::new(left, top),
+                    Pos2::new(right - fold, top),
+                    Pos2::new(right, top + fold),
+                    Pos2::new(right, bottom),
+                    Pos2::new(left, bottom),
+                    Pos2::new(left, top),
+                ];
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]], stroke);
+                }
+                painter.line_segment(
+                    [
+                        Pos2::new(right - fold, top),
+                        Pos2::new(right - fold, top + fold),
+                    ],
+                    Stroke::new(1.2, color),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(right - fold, top + fold),
+                        Pos2::new(right, top + fold),
+                    ],
+                    Stroke::new(1.2, color),
+                );
+            }
+            Icon::Command => {
+                let dx = s * 0.24;
+                let dy = s * 0.22;
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - dx * 1.15, c.y - dy),
+                        Pos2::new(c.x - dx * 0.15, c.y),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - dx * 0.15, c.y),
+                        Pos2::new(c.x - dx * 1.15, c.y + dy),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + dx * 0.1, c.y + dy),
+                        Pos2::new(c.x + dx * 1.25, c.y + dy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
+
+    pub fn inline(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        paint(ui.painter(), rect, icon, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn button(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        icon: Icon,
+        box_size: Vec2,
+        framed: bool,
+        tooltip: &str,
+        aria_label: &str,
+    ) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(box_size, Sense::click());
+        let hovered = response.hovered();
+        let active = response.is_pointer_button_down_on();
+        let focused = response.has_focus();
+
+        let fill = if active {
+            p.control_active
+        } else if hovered {
+            p.control_hover
+        } else if framed {
+            p.control
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if focused {
+            Stroke::new(1.5, p.accent)
+        } else if hovered {
+            Stroke::new(1.0, p.accent)
+        } else if framed {
+            Stroke::new(1.0, p.control_border)
+        } else {
+            Stroke::NONE
+        };
+        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(5),
+                fill,
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        let fg = if hovered || active || focused {
+            p.text
+        } else {
+            p.weak_text
+        };
+        let icon_side = (box_size.x.min(box_size.y) - 6.0).clamp(11.0, 16.0);
+        paint(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::splat(icon_side)),
+            icon,
+            fg,
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, aria_label));
+        response.on_hover_text(tooltip)
     }
 }
 
@@ -406,20 +891,58 @@ impl NoteStrikeApp {
             saved_settings,
             applied_theme: None,
             setup_done: false,
+            heading_font_applied: false,
             logo: None,
-            pwds_logo: None,
+            pwds_logo_mask: None,
+            sidebar_tab: SidebarTab::Files,
             goto_input: String::new(),
             folder_filter: String::new(),
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
             palette_focus_input: false,
+            palette_scroll_to_selected: false,
+            open_menu_request: None,
             clipboard_request: None,
             focus_editor: true,
             scroll_to_selection: false,
             prompt_signature: None,
+            doc_cache: DocCache::default(),
+            folder_scan_rx: None,
+            disk_check_rx: None,
+            last_disk_poll: None,
             capture: None,
             closing: false,
+        }
+    }
+
+    pub fn set_sidebar_tab(&mut self, tab: SidebarTab) {
+        self.sidebar_tab = tab;
+    }
+
+    pub fn sidebar_tab(&self) -> SidebarTab {
+        self.sidebar_tab
+    }
+
+    pub fn is_palette_open(&self) -> bool {
+        self.palette_open
+    }
+
+    pub fn palette_selected_index(&self) -> usize {
+        self.palette_selected
+    }
+
+    pub fn palette_command_count(&self) -> usize {
+        self.palette_items().len()
+    }
+
+    pub fn execute_palette_index(&mut self, index: usize) -> bool {
+        let items = self.palette_items();
+        if let Some(item) = items.get(index) {
+            self.run_command(item.command);
+            true
+        } else {
+            false
         }
     }
 
@@ -428,6 +951,7 @@ impl NoteStrikeApp {
         self.palette_query.clear();
         self.palette_selected = 0;
         self.palette_focus_input = true;
+        self.palette_scroll_to_selected = true;
     }
 
     /// Capture one fully painted frame to `path`, then close the window.
@@ -444,15 +968,37 @@ impl NoteStrikeApp {
     }
 
     fn setup(&mut self, ctx: &egui::Context) {
+        let ready = ctx.fonts_mut(|f| {
+            f.families()
+                .contains(&FontFamily::Name(fonts::SEMIBOLD.into()))
+        });
+        fonts::set_ready(ready);
+
+        if ready && !self.heading_font_applied && self.setup_done {
+            self.heading_font_applied = true;
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                ctx.style_mut_of(theme, |style| {
+                    style
+                        .text_styles
+                        .insert(egui::TextStyle::Heading, fonts::bold(17.5));
+                });
+            }
+        }
+
         if self.setup_done {
             return;
         }
         self.setup_done = true;
-        install_system_fonts(ctx);
+        if !ready {
+            configure_fonts(ctx);
+            ctx.request_repaint();
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(theme) = desktop_theme::detect() {
             ctx.options_mut(|o| o.fallback_theme = theme);
         }
+        // NoteStrike manages Ctrl+Plus/Minus/0 itself via settings.zoom_percent
+        // and applies proportional UI zoom via ctx.set_zoom_factor.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -471,9 +1017,14 @@ impl NoteStrikeApp {
                 style
                     .text_styles
                     .insert(egui::TextStyle::Small, FontId::proportional(11.5));
-                style
-                    .text_styles
-                    .insert(egui::TextStyle::Heading, FontId::proportional(18.0));
+                style.text_styles.insert(
+                    egui::TextStyle::Heading,
+                    if ready {
+                        fonts::bold(17.5)
+                    } else {
+                        FontId::proportional(17.5)
+                    },
+                );
                 style
                     .text_styles
                     .insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
@@ -483,7 +1034,19 @@ impl NoteStrikeApp {
                 v.window_fill = p.elevated;
                 v.window_stroke = Stroke::new(1.0, p.border);
                 v.window_corner_radius = CornerRadius::same(8);
-                v.menu_corner_radius = CornerRadius::same(6);
+                v.menu_corner_radius = CornerRadius::same(7);
+                v.window_shadow = Shadow {
+                    offset: [0, 8],
+                    blur: 20,
+                    spread: 0,
+                    color: p.shadow,
+                };
+                v.popup_shadow = Shadow {
+                    offset: [0, 6],
+                    blur: 14,
+                    spread: 0,
+                    color: p.shadow,
+                };
                 v.extreme_bg_color = p.canvas;
                 v.faint_bg_color = p.elevated;
                 v.code_bg_color = p.control;
@@ -493,7 +1056,7 @@ impl NoteStrikeApp {
                 v.warn_fg_color = p.warn_text;
                 v.error_fg_color = p.error_text;
                 v.selection.bg_fill = p.selection_bg;
-                v.selection.stroke = Stroke::new(1.0, p.accent);
+                v.selection.stroke = Stroke::new(1.5, p.accent);
                 v.text_cursor.stroke = Stroke::new(2.0, p.accent);
 
                 v.widgets.noninteractive.bg_fill = p.panel;
@@ -502,34 +1065,37 @@ impl NoteStrikeApp {
                 v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
                 v.widgets.noninteractive.corner_radius = CornerRadius::same(5);
 
+                // WCAG 2.1 AA 1.4.11 Non-Text Contrast >= 3:1 for checkboxes,
+                // radio buttons, text inputs, and buttons across both themes.
                 v.widgets.inactive.bg_fill = p.control;
                 v.widgets.inactive.weak_bg_fill = p.control;
-                v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
-                v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+                v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.control_border);
+                v.widgets.inactive.fg_stroke = Stroke::new(1.2, p.text);
                 v.widgets.inactive.corner_radius = CornerRadius::same(5);
 
                 v.widgets.hovered.bg_fill = p.control_hover;
                 v.widgets.hovered.weak_bg_fill = p.control_hover;
-                v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-                v.widgets.hovered.fg_stroke = Stroke::new(1.2, p.text);
+                v.widgets.hovered.bg_stroke = Stroke::new(1.2, p.accent);
+                v.widgets.hovered.fg_stroke = Stroke::new(1.4, p.text);
                 v.widgets.hovered.corner_radius = CornerRadius::same(5);
 
                 v.widgets.active.bg_fill = p.control_active;
                 v.widgets.active.weak_bg_fill = p.control_active;
-                v.widgets.active.bg_stroke = Stroke::new(1.2, p.accent);
-                v.widgets.active.fg_stroke = Stroke::new(1.5, p.text);
+                v.widgets.active.bg_stroke = Stroke::new(1.4, p.accent);
+                v.widgets.active.fg_stroke = Stroke::new(1.6, p.text);
                 v.widgets.active.corner_radius = CornerRadius::same(5);
 
                 v.widgets.open.bg_fill = p.control_hover;
                 v.widgets.open.weak_bg_fill = p.control_hover;
-                v.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
-                v.widgets.open.fg_stroke = Stroke::new(1.2, p.text);
+                v.widgets.open.bg_stroke = Stroke::new(1.2, p.accent);
+                v.widgets.open.fg_stroke = Stroke::new(1.4, p.text);
                 v.widgets.open.corner_radius = CornerRadius::same(5);
             });
         }
 
+        self.heading_font_applied = ready;
         self.logo = load_texture(ctx, "notestrike-logo", LOGO_PNG);
-        self.pwds_logo = load_texture(ctx, "pwds-logo", PWDS_LOGO_PNG);
+        self.pwds_logo_mask = load_alpha_mask_texture(ctx, "pwds-logo-mask", PWDS_LOGO_PNG);
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -538,6 +1104,17 @@ impl NoteStrikeApp {
         }
         self.applied_theme = Some(self.ws.settings.theme);
         ctx.set_theme(theme_preference(self.ws.settings.theme));
+    }
+
+    fn apply_zoom(&self, ctx: &egui::Context) -> (f32, f32) {
+        let zoom_scale = self.ws.settings.zoom_percent as f32 / 100.0;
+        // Scale entire UI proportionally between 75% and 200% for low-vision
+        // ergonomics while keeping chrome usable up to 400% text magnification.
+        let ui_zoom = zoom_scale.clamp(0.75, 2.0);
+        if (ctx.zoom_factor() - ui_zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(ui_zoom);
+        }
+        (zoom_scale, ui_zoom)
     }
 
     fn persist_settings(&mut self) {
@@ -558,7 +1135,7 @@ impl NoteStrikeApp {
         };
     }
 
-    fn editor_id(tab_id: u64) -> Id {
+    pub fn editor_id(tab_id: u64) -> Id {
         Id::new(("notestrike-editor", tab_id))
     }
 
@@ -592,6 +1169,72 @@ impl NoteStrikeApp {
         self.focus_editor = true;
     }
 
+    /// Perform single-match replace while recording before/after snapshots in
+    /// the editor's [`egui::util::undoer::Undoer`] so `Ctrl+Z` cleanly reverts it.
+    fn replace_step_with_undo(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.ws.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let id = Self::editor_id(tab_id);
+        let before_text = tab.text.clone();
+        let before_range = TextEditState::load(ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .unwrap_or_else(|| {
+                CCursorRange::two(
+                    CCursor::new(self.ws.selection.0),
+                    CCursor::new(self.ws.selection.1),
+                )
+            });
+
+        self.ws.replace_step();
+
+        if let Some(tab) = self.ws.tab(tab_id)
+            && tab.text != before_text
+        {
+            let after_range = CCursorRange::two(
+                CCursor::new(self.ws.selection.0),
+                CCursor::new(self.ws.selection.1),
+            );
+            let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(before_range, before_text));
+            state.set_undoer(undoer);
+            state.cursor.set_char_range(Some(after_range));
+            state.store(ctx, id);
+        }
+    }
+
+    /// Perform Replace All while recording before/after snapshots in the
+    /// editor's undo stack so `Ctrl+Z` cleanly reverts the batch replacement.
+    fn replace_all_with_undo(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.ws.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let id = Self::editor_id(tab_id);
+        let before_text = tab.text.clone();
+        let before_range = TextEditState::load(ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .unwrap_or_else(|| {
+                CCursorRange::two(
+                    CCursor::new(self.ws.selection.0),
+                    CCursor::new(self.ws.selection.1),
+                )
+            });
+
+        let count = self.ws.replace_all();
+        if count > 0 && self.ws.tab(tab_id).is_some() {
+            let after_range = CCursorRange::one(CCursor::new(0));
+            let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(before_range, before_text));
+            state.set_undoer(undoer);
+            state.cursor.set_char_range(Some(after_range));
+            state.store(ctx, id);
+        }
+    }
+
     fn run_command(&mut self, cmd: StudioCommand) {
         match cmd {
             StudioCommand::NewTab => {
@@ -603,11 +1246,19 @@ impl NoteStrikeApp {
             }
             StudioCommand::OpenFolder => {
                 self.ws.open_folder_dialog(self.dialogs.as_mut());
+                if self.ws.settings.workspace_folder.is_some() {
+                    self.sidebar_tab = SidebarTab::Files;
+                }
             }
             StudioCommand::CloseFolder => {
+                let had_folder = self.ws.settings.workspace_folder.is_some();
                 self.ws.set_workspace_folder(None);
                 self.folder_filter.clear();
-                self.ws.status = "Closed folder workspace.".into();
+                self.ws.status = if had_folder {
+                    "Closed folder workspace.".into()
+                } else {
+                    "No folder workspace is open.".into()
+                };
             }
             StudioCommand::Save => {
                 self.ws.save_active(false, self.dialogs.as_mut());
@@ -707,6 +1358,23 @@ impl NoteStrikeApp {
         if self.palette_open {
             return;
         }
+
+        // Windows / Linux Alt+key menu mnemonics (Alt+F/E/O/V/H)
+        if !keys::IS_MAC {
+            for (key, menu) in [
+                (Key::F, TopMenu::File),
+                (Key::E, TopMenu::Edit),
+                (Key::O, TopMenu::Format),
+                (Key::V, TopMenu::View),
+                (Key::H, TopMenu::Help),
+            ] {
+                if pressed(KeyboardShortcut::new(egui::Modifiers::ALT, key)) {
+                    self.open_menu_request = Some(menu);
+                    return;
+                }
+            }
+        }
+
         // Specific combinations with Shift/Alt before unshifted chords.
         if pressed(keys::SAVE_AS) {
             self.run_command(StudioCommand::SaveAs);
@@ -784,17 +1452,23 @@ impl NoteStrikeApp {
     fn studio_header(&mut self, ui: &mut egui::Ui, can_show_sidebar: bool) {
         let p = palette::for_dark(ui.visuals().dark_mode);
         let width = ui.available_width();
-        ui.horizontal(|ui| {
+        let mut open_parent_folder: Option<PathBuf> = None;
+
+        egui::MenuBar::new().ui(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if let Some(logo) = &self.logo {
                 ui.add(
                     egui::Image::new(logo)
-                        .fit_to_exact_size(egui::vec2(18.0, 18.0))
-                        .alt_text("NoteStrike geometric mark"),
+                        .fit_to_exact_size(egui::vec2(19.0, 19.0))
+                        .alt_text("NoteStrike logo"),
                 );
             }
             if width > 500.0 {
-                ui.label(RichText::new(APP_NAME).strong().color(p.text));
+                ui.label(
+                    RichText::new(APP_NAME)
+                        .font(fonts::semibold(13.5))
+                        .color(p.text),
+                );
                 ui.add_space(2.0);
                 ui.separator();
             }
@@ -803,61 +1477,59 @@ impl NoteStrikeApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 3.5);
 
-                let palette_label = if width > 780.0 {
+                let palette_label = if width > 820.0 {
                     format!("Commands  {}", keys::label(keys::COMMAND_PALETTE))
                 } else {
                     "Commands".into()
                 };
-                if ui
+                let palette_btn = ui
                     .add(
-                        egui::Button::new(RichText::new(palette_label).size(12.0))
-                            .stroke(Stroke::new(1.0, p.border)),
+                        egui::Button::new(RichText::new(palette_label).size(12.0).color(p.text))
+                            .fill(p.control)
+                            .stroke(Stroke::new(1.0, p.control_border)),
                     )
                     .on_hover_text(format!(
                         "Open command palette ({} / F1)",
                         keys::label(keys::COMMAND_PALETTE)
-                    ))
-                    .clicked()
-                {
+                    ));
+                palette_btn.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Open command palette",
+                    )
+                });
+                if palette_btn.clicked() {
                     self.open_command_palette();
                 }
 
                 if width > 620.0 {
                     let preview_on = self.ws.settings.markdown_preview;
-                    let preview_btn = egui::Button::new(RichText::new("Preview").size(12.0))
-                        .fill(if preview_on { p.accent_soft } else { p.control })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if preview_on { p.accent } else { p.border },
-                        ));
-                    if ui
-                        .add(preview_btn)
-                        .on_hover_text(format!(
+                    let preview_resp = toggle_chip(
+                        ui,
+                        p,
+                        "Preview",
+                        preview_on,
+                        &format!(
                             "Toggle Markdown split preview ({})",
                             keys::label(keys::TOGGLE_PREVIEW)
-                        ))
-                        .clicked()
-                    {
+                        ),
+                    );
+                    if preview_resp.clicked() {
                         self.ws.settings.markdown_preview = !self.ws.settings.markdown_preview;
                     }
 
                     let find_active = self.ws.find.visible;
-                    let find_btn = egui::Button::new(RichText::new("Find").size(12.0))
-                        .fill(if find_active {
-                            p.accent_soft
-                        } else {
-                            p.control
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if find_active { p.accent } else { p.border },
-                        ));
-                    if ui
-                        .add(find_btn)
-                        .on_hover_text(format!("Find and replace ({})", keys::label(keys::FIND)))
-                        .clicked()
-                    {
+                    let find_resp = toggle_chip(
+                        ui,
+                        p,
+                        "Find",
+                        find_active,
+                        &format!("Find and replace ({})", keys::label(keys::FIND)),
+                    );
+                    if find_resp.clicked() {
                         if self.ws.find.visible {
                             self.ws.find.visible = false;
                             self.focus_editor = true;
@@ -867,62 +1539,91 @@ impl NoteStrikeApp {
                     }
 
                     let wrap_on = self.ws.settings.word_wrap;
-                    let wrap_btn = egui::Button::new(RichText::new("Wrap").size(12.0))
-                        .fill(if wrap_on { p.accent_soft } else { p.control })
-                        .stroke(Stroke::new(1.0, if wrap_on { p.accent } else { p.border }));
-                    if ui
-                        .add(wrap_btn)
-                        .on_hover_text(format!(
-                            "Toggle word wrap ({})",
-                            keys::label(keys::TOGGLE_WRAP)
-                        ))
-                        .clicked()
-                    {
+                    let wrap_resp = toggle_chip(
+                        ui,
+                        p,
+                        "Wrap",
+                        wrap_on,
+                        &format!("Toggle word wrap ({})", keys::label(keys::TOGGLE_WRAP)),
+                    );
+                    if wrap_resp.clicked() {
                         self.ws.settings.word_wrap = !self.ws.settings.word_wrap;
                     }
                 }
 
                 if can_show_sidebar {
                     let sidebar_on = self.ws.settings.sidebar_open;
-                    let sidebar_btn = egui::Button::new(RichText::new("Workspace").size(12.0))
-                        .fill(if sidebar_on { p.accent_soft } else { p.control })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if sidebar_on { p.accent } else { p.border },
-                        ));
-                    if ui
-                        .add(sidebar_btn)
-                        .on_hover_text(format!(
+                    let sidebar_resp = toggle_chip(
+                        ui,
+                        p,
+                        "Workspace",
+                        sidebar_on,
+                        &format!(
                             "Toggle workspace sidebar ({})",
                             keys::label(keys::TOGGLE_SIDEBAR)
-                        ))
-                        .clicked()
-                    {
+                        ),
+                    );
+                    if sidebar_resp.clicked() {
                         self.ws.settings.sidebar_open = !self.ws.settings.sidebar_open;
                     }
                 }
 
-                if width > 920.0
-                    && let Some(path) = self.ws.active_tab().and_then(|t| t.path.as_ref())
-                    && let Some(parent) = path.parent()
+                // Active-file parent directory breadcrumb: sits inside the MenuBar's
+                // true remaining space between Help and Workspace, formatted cleanly
+                // so trailing segments stay legible and clicking opens the folder.
+                let remaining = ui.available_width();
+                if width > 900.0
+                    && remaining >= 110.0
+                    && let Some(parent) = self
+                        .ws
+                        .active_tab()
+                        .and_then(|t| t.path.as_deref())
+                        .and_then(Path::parent)
+                        .filter(|dir| !dir.as_os_str().is_empty())
                 {
+                    let parent_buf = parent.to_path_buf();
+                    let full_display = parent_buf.display().to_string();
+                    let max_chars = ((remaining - 46.0) / 6.5).floor().clamp(14.0, 48.0) as usize;
+                    let compact = compact_parent_path(&parent_buf, max_chars);
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(parent.display().to_string())
-                                .size(11.5)
-                                .color(p.weak_text),
-                        )
-                        .truncate(),
-                    );
+                    let btn = egui::Button::new(
+                        RichText::new(&compact)
+                            .font(fonts::mono(11.0))
+                            .color(p.weak_text),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE);
+                    let resp = ui.add(btn).on_hover_text(format!(
+                        "{full_display}\nClick to open folder in Workspace sidebar"
+                    ));
+                    let aria = format!("Open parent folder {compact} in workspace sidebar");
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &aria)
+                    });
+                    if resp.clicked() {
+                        open_parent_folder = Some(parent_buf);
+                    }
+                    icons::inline(ui, icons::Icon::Folder, 13.0, p.weak_text);
                 }
             });
         });
+
+        if let Some(folder) = open_parent_folder {
+            self.ws.settings.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Files;
+            if self.capture.is_some() {
+                self.ws.set_workspace_folder(Some(folder.clone()));
+            } else {
+                self.ws.queue_workspace_folder(Some(folder.clone()));
+            }
+            self.ws.status = format!("Opened folder {}", folder.display());
+        }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
+        let requested_menu = self.open_menu_request.take();
+        {
+            let file_resp = ui.menu_button("File", |ui| {
                 if ui
                     .add(
                         egui::Button::new("New tab")
@@ -1052,8 +1753,14 @@ impl NoteStrikeApp {
                     self.ws.request_quit();
                 }
             });
+            if requested_menu == Some(TopMenu::File) {
+                egui::Popup::open_id(
+                    ui.ctx(),
+                    egui::Popup::default_response_id(&file_resp.response),
+                );
+            }
 
-            ui.menu_button("Edit", |ui| {
+            let edit_resp = ui.menu_button("Edit", |ui| {
                 if ui
                     .add(egui::Button::new("Undo").shortcut_text(keys::label(keys::UNDO)))
                     .clicked()
@@ -1104,10 +1811,7 @@ impl NoteStrikeApp {
                     self.ws.show_find(false);
                 }
                 if ui
-                    .add(
-                        egui::Button::new("Find next")
-                            .shortcut_text(keys::label(keys::FIND_NEXT)),
-                    )
+                    .add(egui::Button::new("Find next").shortcut_text(keys::label(keys::FIND_NEXT)))
                     .clicked()
                 {
                     ui.close();
@@ -1141,8 +1845,14 @@ impl NoteStrikeApp {
                     self.run_command(StudioCommand::GoToLine);
                 }
             });
+            if requested_menu == Some(TopMenu::Edit) {
+                egui::Popup::open_id(
+                    ui.ctx(),
+                    egui::Popup::default_response_id(&edit_resp.response),
+                );
+            }
 
-            ui.menu_button("Format", |ui| {
+            let format_resp = ui.menu_button("Format", |ui| {
                 ui.checkbox(&mut self.ws.settings.word_wrap, "Word wrap");
                 ui.separator();
                 let Some(tab_id) = self.ws.active_tab().map(|t| t.id) else {
@@ -1170,8 +1880,14 @@ impl NoteStrikeApp {
                     }
                 });
             });
+            if requested_menu == Some(TopMenu::Format) {
+                egui::Popup::open_id(
+                    ui.ctx(),
+                    egui::Popup::default_response_id(&format_resp.response),
+                );
+            }
 
-            ui.menu_button("View", |ui| {
+            let view_resp = ui.menu_button("View", |ui| {
                 if ui
                     .add(
                         egui::Button::new("Command palette…")
@@ -1224,7 +1940,7 @@ impl NoteStrikeApp {
                 ui.menu_button("Theme", |ui| {
                     for (choice, label) in [
                         (ThemeChoice::Dark, "Strike Dark (Studio)"),
-                        (ThemeChoice::Light, "Light"),
+                        (ThemeChoice::Light, "Warm Paper (Light)"),
                         (ThemeChoice::System, SYSTEM_THEME_LABEL),
                     ] {
                         if ui.radio(self.ws.settings.theme == choice, label).clicked() {
@@ -1234,8 +1950,14 @@ impl NoteStrikeApp {
                     }
                 });
             });
+            if requested_menu == Some(TopMenu::View) {
+                egui::Popup::open_id(
+                    ui.ctx(),
+                    egui::Popup::default_response_id(&view_resp.response),
+                );
+            }
 
-            ui.menu_button("Help", |ui| {
+            let help_resp = ui.menu_button("Help", |ui| {
                 if ui
                     .add(egui::Button::new("Command palette…").shortcut_text("F1"))
                     .clicked()
@@ -1253,486 +1975,772 @@ impl NoteStrikeApp {
                     self.run_command(StudioCommand::About);
                 }
             });
-        });
+            if requested_menu == Some(TopMenu::Help) {
+                egui::Popup::open_id(
+                    ui.ctx(),
+                    egui::Popup::default_response_id(&help_resp.response),
+                );
+            }
+        }
     }
 
-    // ----- resizable workspace sidebar -----------------------------------
+    // ----- distilled 3-tab workspace sidebar -----------------------------
 
     fn workspace_sidebar(&mut self, ui: &mut egui::Ui) {
         let p = palette::for_dark(ui.visuals().dark_mode);
         let mut activate_tab: Option<u64> = None;
         let mut close_tab: Option<u64> = None;
         let mut add_tab = false;
-        let mut open_dialog = false;
-        let mut open_recent: Option<PathBuf> = None;
+        let mut open_file_path: Option<PathBuf> = None;
         let mut clear_recent = false;
         let mut change_eol: Option<(u64, LineEnding)> = None;
         let mut change_enc: Option<(u64, TextEncoding)> = None;
         let mut trigger_goto = false;
         let mut jump_to_line: Option<usize> = None;
+        let mut follow_wiki: Option<String> = None;
         let mut open_folder_btn = false;
         let mut close_folder_btn = false;
+        let mut copy_path_text: Option<String> = None;
+
+        let active_stem = self
+            .ws
+            .active_tab()
+            .and_then(|t| t.path.as_ref())
+            .and_then(|path| path.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let backlinks: Vec<(String, PathBuf)> =
+            markdown::backlinks_to(&self.ws.folder_notes, &active_stem)
+                .into_iter()
+                .map(|n| (n.file_name.clone(), n.path.clone()))
+                .collect();
+        let outline_count = self.doc_cache.headings.len() + backlinks.len();
+
+        // Segmented navigation strip (single-line uniform height across all 3 views)
+        egui::Frame::NONE
+            .fill(p.canvas)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(3))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 3.0);
+                ui.columns(3, |cols| {
+                    let tabs = [
+                        (SidebarTab::Files, "Files".to_owned()),
+                        (
+                            SidebarTab::Outline,
+                            if outline_count > 0 {
+                                format!("Outline {outline_count}")
+                            } else {
+                                "Outline".to_owned()
+                            },
+                        ),
+                        (SidebarTab::Info, "Info".to_owned()),
+                    ];
+                    for (col, (tab, label)) in cols.iter_mut().zip(tabs) {
+                        let active = self.sidebar_tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(&label)
+                                .font(if active {
+                                    fonts::semibold(11.0)
+                                } else {
+                                    FontId::proportional(11.0)
+                                })
+                                .color(if active { p.text } else { p.weak_text }),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .fill(if active {
+                            p.elevated
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if active {
+                            Stroke::new(1.0, p.border)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .min_size(Vec2::new(col.available_width(), 24.0));
+                        let resp = col.add(btn);
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                active,
+                                format!("Sidebar view: {label}"),
+                            )
+                        });
+                        if resp.clicked() {
+                            self.sidebar_tab = tab;
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
 
         egui::ScrollArea::vertical()
-            .id_salt("notestrike-sidebar-scroll")
+            .id_salt(("notestrike-sidebar-scroll", self.sidebar_tab as u8))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().item_spacing.y = 7.0;
 
-                // Section 1: Open Documents
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Open documents ({})", self.ws.tabs.len()))
-                            .strong()
-                            .size(12.5)
-                            .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("+ New").size(11.5)))
-                            .on_hover_text(format!("New tab ({})", keys::label(keys::NEW_TAB)))
-                            .clicked()
-                        {
-                            add_tab = true;
-                        }
-                    });
-                });
-
-                for (idx, tab) in self.ws.tabs.iter().enumerate() {
-                    let selected = idx == self.ws.active;
-                    let title = tab.title();
-                    let dirty = tab.is_dirty();
-                    let row_fill = if selected {
-                        p.elevated
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let row_stroke = if selected {
-                        Stroke::new(1.0, p.border)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let frame = egui::Frame::NONE
-                        .fill(row_fill)
-                        .stroke(row_stroke)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 5));
-                    let resp = frame.show(ui, |ui| {
+                match self.sidebar_tab {
+                    SidebarTab::Files => {
+                        // 1. Folder Workspace (top priority when browsing notes)
                         ui.horizontal(|ui| {
-                            let dot_color = if dirty {
-                                p.accent
-                            } else if selected {
-                                p.ok_dot
-                            } else {
-                                p.weak_text
-                            };
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 3.2, dot_color);
-
-                            let text = if selected {
-                                RichText::new(&title).strong().size(12.5).color(p.text)
-                            } else {
-                                RichText::new(&title).size(12.5).color(p.weak_text)
-                            };
-                            let label_resp = ui
-                                .add(
-                                    egui::Button::selectable(selected, text)
-                                        .frame_when_inactive(false),
-                                )
-                                .on_hover_text(match &tab.path {
-                                    Some(path) => path.display().to_string(),
-                                    None => "Unsaved draft".into(),
-                                });
-                            if label_resp.clicked() {
-                                activate_tab = Some(tab.id);
-                            }
-                            if label_resp.middle_clicked() {
-                                close_tab = Some(tab.id);
-                            }
-
+                            ui.label(
+                                RichText::new("Folder workspace")
+                                    .font(fonts::semibold(12.5))
+                                    .color(p.text),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("×").size(13.5).color(p.weak_text),
-                                        )
-                                        .frame_when_inactive(false)
-                                        .small(),
-                                    )
-                                    .on_hover_text("Close tab")
-                                    .clicked()
-                                {
-                                    close_tab = Some(tab.id);
-                                }
-                                ui.label(
-                                    RichText::new(tab.eol.short()).size(10.5).color(p.weak_text),
-                                );
-                            });
-                        });
-                    });
-                    if selected {
-                        let r = resp.response.rect;
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(r.left(), r.top() + 4.0),
-                                Pos2::new(r.left() + 2.5, r.bottom() - 4.0),
-                            ),
-                            1.0,
-                            p.accent,
-                        );
-                    }
-                }
-
-                ui.add_space(4.0);
-                ui.separator();
-
-                // Section 2: Document Inspector
-                ui.label(
-                    RichText::new("Document inspector")
-                        .strong()
-                        .size(12.5)
-                        .color(p.text),
-                );
-                if let Some(tab) = self.ws.active_tab() {
-                    let tab_id = tab.id;
-                    let eol = tab.eol;
-                    let enc = tab.encoding;
-                    let lines = search::line_count(&tab.text);
-                    let words = search::word_count(&tab.text);
-                    let chars = tab.text.chars().count();
-                    let approx_bytes = tab.text.len() as u64;
-                    let (line, col) = search::line_col(&tab.text, self.ws.selection.1);
-                    let sel_span = self.ws.selection.1.saturating_sub(self.ws.selection.0);
-                    let (integrity_label, integrity_color) =
-                        if tab.external != ExternalState::InSync {
-                            ("Changed on disk", p.warn_text)
-                        } else if tab.invalid_sequences > 0 {
-                            ("Encoding notice", p.warn_text)
-                        } else if tab.read_only {
-                            ("Read-only file", p.warn_text)
-                        } else if tab.is_dirty() {
-                            ("Modified · Unsaved", p.accent_text)
-                        } else if tab.path.is_some() {
-                            ("Saved · In sync", p.ok_dot)
-                        } else {
-                            ("Untitled draft", p.weak_text)
-                        };
-
-                    egui::Frame::NONE
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 5.0;
-
-                            inspector_row(ui, p, "State", integrity_label, integrity_color);
-                            let pos_text = if sel_span > 0 {
-                                format!("Ln {line}, Col {col} ({sel_span} sel)")
-                            } else {
-                                format!("Ln {line}, Col {col}")
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Cursor").size(11.5).color(p.weak_text));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if self.ws.settings.workspace_folder.is_some() {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(pos_text).size(11.5).color(p.text),
+                                                RichText::new("Close")
+                                                    .size(11.0)
+                                                    .color(p.weak_text),
                                             )
                                             .frame_when_inactive(false),
                                         )
-                                        .on_hover_text("Go to line")
                                         .clicked()
                                     {
-                                        trigger_goto = true;
+                                        close_folder_btn = true;
                                     }
-                                });
-                            });
-                            inspector_row(
-                                ui,
-                                p,
-                                "Structure",
-                                &format!("{lines} lines · {words} words"),
-                                p.text,
-                            );
-                            inspector_row(
-                                ui,
-                                p,
-                                "Volume",
-                                &format!("{chars} chars · {}", human_size(approx_bytes)),
-                                p.text,
-                            );
-
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Encoding").size(11.5).color(p.weak_text));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.menu_button(RichText::new(enc.label()).size(11.5), |ui| {
-                                        for candidate in TextEncoding::ALL {
-                                            if ui
-                                                .radio(candidate == enc, candidate.label())
-                                                .clicked()
-                                            {
-                                                ui.close();
-                                                change_enc = Some((tab_id, candidate));
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Endings").size(11.5).color(p.weak_text));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.menu_button(RichText::new(eol.label()).size(11.5), |ui| {
-                                        for candidate in LineEnding::ALL {
-                                            if ui
-                                                .radio(candidate == eol, candidate.label())
-                                                .clicked()
-                                            {
-                                                ui.close();
-                                                change_eol = Some((tab_id, candidate));
-                                            }
-                                        }
-                                    });
-                                });
+                                } else if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Open…").size(11.0))
+                                            .fill(p.control)
+                                            .stroke(Stroke::new(1.0, p.control_border)),
+                                    )
+                                    .clicked()
+                                {
+                                    open_folder_btn = true;
+                                }
                             });
                         });
-                }
 
-                ui.add_space(4.0);
-                ui.separator();
+                        if let Some(ref folder) = self.ws.settings.workspace_folder {
+                            let folder_name = folder
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| folder.display().to_string());
+                            ui.horizontal(|ui| {
+                                icons::inline(ui, icons::Icon::Folder, 13.0, p.accent_text);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&folder_name)
+                                            .font(fonts::semibold(11.5))
+                                            .color(p.weak_text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(folder.display().to_string());
+                            });
 
-                // Optional Section: Outline & Backlinks (for Markdown headings / folder notes)
-                if let Some(tab) = self.ws.active_tab() {
-                    let headings = markdown::extract_headings(&tab.text);
-                    let active_stem = tab
-                        .path
-                        .as_ref()
-                        .and_then(|p| p.file_stem())
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let backlinks: Vec<(String, PathBuf)> =
-                        markdown::backlinks_to(&self.ws.folder_notes, &active_stem)
-                            .into_iter()
-                            .map(|n| (n.file_name.clone(), n.path.clone()))
-                            .collect();
-                    if !headings.is_empty() || !backlinks.is_empty() {
-                        ui.label(
-                            RichText::new("Outline & backlinks")
-                                .strong()
-                                .size(12.5)
-                                .color(p.text),
-                        );
-                        egui::Frame::NONE
-                            .fill(p.elevated)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 7))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                for h in headings.iter().take(24) {
-                                    let indent = (h.level.saturating_sub(1) as f32) * 8.0;
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(indent);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(&h.title)
-                                                        .size(11.5)
-                                                        .color(p.text),
-                                                )
-                                                .frame_when_inactive(false),
-                                            )
-                                            .on_hover_text(format!("Jump to line {}", h.line))
-                                            .clicked()
-                                        {
-                                            jump_to_line = Some(h.line);
-                                        }
+                            let filter_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.folder_filter)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Filter folder files…"),
+                            );
+                            filter_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::TextEdit,
+                                    true,
+                                    "Filter folder files",
+                                )
+                            });
+
+                            let q = self.folder_filter.trim().to_ascii_lowercase();
+                            let active_path = self.ws.active_tab().and_then(|t| t.path.as_deref());
+                            let matching: Vec<&FolderNote> = self
+                                .ws
+                                .folder_notes
+                                .iter()
+                                .filter(|n| {
+                                    q.is_empty() || n.file_name.to_ascii_lowercase().contains(&q)
+                                })
+                                .collect();
+                            let total_matching = matching.len();
+
+                            if total_matching == 0 {
+                                ui.label(
+                                    RichText::new(if self.ws.folder_notes.is_empty() {
+                                        "No plain-text or Markdown files found in this folder."
+                                    } else {
+                                        "No files match the current filter."
+                                    })
+                                    .size(11.5)
+                                    .color(p.weak_text),
+                                );
+                            } else {
+                                for note in matching.iter().take(MAX_SIDEBAR_FOLDER_FILES) {
+                                    let is_open = active_path == Some(note.path.as_path());
+                                    let text = RichText::new(&note.file_name)
+                                        .font(if is_open {
+                                            fonts::semibold(12.0)
+                                        } else {
+                                            FontId::proportional(12.0)
+                                        })
+                                        .color(if is_open { p.text } else { p.weak_text });
+                                    let row_btn = egui::Button::selectable(is_open, text)
+                                        .frame_when_inactive(false)
+                                        .min_size(Vec2::new(ui.available_width(), 22.0));
+                                    let resp = ui
+                                        .add(row_btn)
+                                        .on_hover_text(note.path.display().to_string());
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::SelectableLabel,
+                                            true,
+                                            is_open,
+                                            format!("Folder file {}", note.file_name),
+                                        )
                                     });
-                                }
-                                if !backlinks.is_empty() {
-                                    if !headings.is_empty() {
-                                        ui.separator();
+                                    if resp.clicked() {
+                                        open_file_path = Some(note.path.clone());
                                     }
+                                }
+                                if total_matching > MAX_SIDEBAR_FOLDER_FILES {
+                                    let hidden = total_matching - MAX_SIDEBAR_FOLDER_FILES;
                                     ui.label(
-                                        RichText::new(format!("Linked from ({})", backlinks.len()))
-                                            .size(11.0)
-                                            .color(p.accent_text),
+                                        RichText::new(format!(
+                                            "+{hidden} more file{} — filter to narrow",
+                                            if hidden == 1 { "" } else { "s" }
+                                        ))
+                                        .size(11.0)
+                                        .color(p.weak_text),
                                     );
-                                    for (name, path) in backlinks {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(name).size(11.5).color(p.text),
-                                                )
-                                                .frame_when_inactive(false),
-                                            )
-                                            .on_hover_text(path.display().to_string())
-                                            .clicked()
-                                        {
-                                            open_recent = Some(path);
-                                        }
-                                    }
                                 }
-                            });
-                        ui.add_space(4.0);
-                        ui.separator();
-                    }
-                }
-
-                // Optional Section: Folder Workspace / Vault
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Folder workspace")
-                            .strong()
-                            .size(12.5)
-                            .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.ws.settings.workspace_folder.is_some() {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Close").size(11.0).color(p.weak_text),
-                                    )
-                                    .frame_when_inactive(false),
-                                )
-                                .clicked()
-                            {
-                                close_folder_btn = true;
                             }
-                        } else if ui
-                            .add(egui::Button::new(RichText::new("Open…").size(11.0)))
-                            .clicked()
-                        {
-                            open_folder_btn = true;
-                        }
-                    });
-                });
-                if let Some(ref folder) = self.ws.settings.workspace_folder {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(folder.display().to_string())
-                                .size(10.5)
-                                .color(p.weak_text),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.folder_filter)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Filter folder files…"),
-                    );
-                    let q = self.folder_filter.trim().to_ascii_lowercase();
-                    for note in self
-                        .ws
-                        .folder_notes
-                        .iter()
-                        .filter(|n| q.is_empty() || n.file_name.to_ascii_lowercase().contains(&q))
-                        .take(60)
-                    {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(&note.file_name).size(12.0).color(p.text),
-                                )
-                                .frame_when_inactive(false),
-                            )
-                            .on_hover_text(note.path.display().to_string())
-                            .clicked()
-                        {
-                            open_recent = Some(note.path.clone());
-                        }
-                    }
-                } else {
-                    ui.label(
-                        RichText::new(
-                            "Open a folder to browse notes and index [[wikilink]] backlinks.",
-                        )
-                        .size(11.0)
-                        .color(p.weak_text),
-                    );
-                }
-
-                ui.add_space(4.0);
-                ui.separator();
-
-                // Section 3: Recent Files
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Recent files")
-                            .strong()
-                            .size(12.5)
-                            .color(p.text),
-                    );
-                    if !self.ws.settings.recent_files.is_empty() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Clear").size(11.0).color(p.weak_text),
-                                    )
-                                    .frame_when_inactive(false),
-                                )
-                                .on_hover_text("Clear recent files history")
-                                .clicked()
-                            {
-                                clear_recent = true;
-                            }
-                        });
-                    }
-                });
-
-                if self.ws.settings.recent_files.is_empty() {
-                    egui::Frame::NONE
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
+                        } else {
                             ui.label(
                                 RichText::new(
-                                    "Files you open or save appear here for one-click access.",
+                                    "Open a folder to browse notes and index [[wikilink]] backlinks.",
                                 )
                                 .size(11.5)
                                 .color(p.weak_text),
                             );
-                            ui.add_space(4.0);
-                            if ui.button(RichText::new("Open file…").size(12.0)).clicked() {
-                                open_dialog = true;
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+
+                        // 2. Open Documents (compact, honest status indicators, zero left bar)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Open documents ({})", self.ws.tabs.len()))
+                                    .font(fonts::semibold(12.5))
+                                    .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icons::button(
+                                    ui,
+                                    p,
+                                    icons::Icon::Plus,
+                                    Vec2::new(22.0, 22.0),
+                                    true,
+                                    &format!("New tab ({})", keys::label(keys::NEW_TAB)),
+                                    "New tab",
+                                )
+                                .clicked()
+                                {
+                                    add_tab = true;
+                                }
+                            });
+                        });
+
+                        for (idx, tab) in self.ws.tabs.iter().enumerate() {
+                            let selected = idx == self.ws.active;
+                            let title = tab.title();
+                            let dirty = tab.is_dirty();
+                            let saved = tab.path.is_some();
+                            let row_fill = if selected {
+                                p.elevated
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let row_stroke = if selected {
+                                Stroke::new(1.0, p.accent)
+                            } else {
+                                Stroke::NONE
+                            };
+                            egui::Frame::NONE
+                                .fill(row_fill)
+                                .stroke(row_stroke)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_sync_dot(ui.painter(), dot_rect.center(), p, dirty, saved, false);
+
+                                        let text = if selected {
+                                            RichText::new(&title)
+                                                .font(fonts::semibold(12.5))
+                                                .color(p.text)
+                                        } else {
+                                            RichText::new(&title).size(12.5).color(p.weak_text)
+                                        };
+                                        let label_resp = ui
+                                            .add(
+                                                egui::Button::selectable(selected, text)
+                                                    .frame_when_inactive(false),
+                                            )
+                                            .on_hover_text(match &tab.path {
+                                                Some(path) => path.display().to_string(),
+                                                None => "Untitled draft".into(),
+                                            });
+                                        let aria = format!(
+                                            "Open document: {title}{}",
+                                            if dirty { ", modified" } else if saved { ", saved" } else { ", untitled draft" }
+                                        );
+                                        label_resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                true,
+                                                selected,
+                                                &aria,
+                                            )
+                                        });
+                                        if label_resp.clicked() {
+                                            activate_tab = Some(tab.id);
+                                        }
+                                        if label_resp.middle_clicked() {
+                                            close_tab = Some(tab.id);
+                                        }
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let close_aria = format!("Close {title}");
+                                                if icons::button(
+                                                    ui,
+                                                    p,
+                                                    icons::Icon::Close,
+                                                    Vec2::new(20.0, 20.0),
+                                                    false,
+                                                    "Close tab",
+                                                    &close_aria,
+                                                )
+                                                .clicked()
+                                                {
+                                                    close_tab = Some(tab.id);
+                                                }
+                                                ui.label(
+                                                    RichText::new(tab.eol.short())
+                                                        .font(fonts::mono(10.5))
+                                                        .color(p.weak_text),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+
+                        // 3. Recent Files (compact, clutter-free)
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Recent files")
+                                    .font(fonts::semibold(12.5))
+                                    .color(p.text),
+                            );
+                            if !self.ws.settings.recent_files.is_empty() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Clear")
+                                                    .size(11.0)
+                                                    .color(p.weak_text),
+                                            )
+                                            .frame_when_inactive(false),
+                                        )
+                                        .on_hover_text("Clear recent files history")
+                                        .clicked()
+                                    {
+                                        clear_recent = true;
+                                    }
+                                });
                             }
                         });
-                } else {
-                    for path in &self.ws.settings.recent_files {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        let folder = path
-                            .parent()
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_default();
-                        let resp = ui
-                            .add(
-                                egui::Button::new(RichText::new(name).size(12.0).color(p.text))
-                                    .frame_when_inactive(false),
-                            )
-                            .on_hover_text(path.display().to_string());
-                        if resp.clicked() {
-                            open_recent = Some(path.clone());
-                        }
-                        if !folder.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(folder).size(10.5).color(p.weak_text),
-                                )
-                                .truncate(),
+
+                        if self.ws.settings.recent_files.is_empty() {
+                            ui.label(
+                                RichText::new("Opened or saved files will appear here.")
+                                    .size(11.5)
+                                    .color(p.weak_text),
                             );
+                        } else {
+                            for path in &self.ws.settings.recent_files {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string());
+                                let folder = path
+                                    .parent()
+                                    .map(|d| compact_parent_path(d, 30))
+                                    .unwrap_or_default();
+                                let resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&name).size(12.0).color(p.text),
+                                        )
+                                        .frame_when_inactive(false),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                if resp.clicked() {
+                                    open_file_path = Some(path.clone());
+                                }
+                                if !folder.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(folder).size(10.5).color(p.weak_text),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    SidebarTab::Outline => {
+                        let total_headings = self.doc_cache.headings.len();
+                        ui.label(
+                            RichText::new(if total_headings > 0 {
+                                format!("Headings ({total_headings})")
+                            } else {
+                                "Headings".to_owned()
+                            })
+                            .font(fonts::semibold(12.5))
+                            .color(p.text),
+                        );
+
+                        if total_headings == 0 {
+                            ui.label(
+                                RichText::new(
+                                    "No Markdown headings in this document. Add # Heading lines to jump between sections.",
+                                )
+                                .size(11.5)
+                                .color(p.weak_text),
+                            );
+                        } else {
+                            for h in self.doc_cache.headings.iter().take(MAX_OUTLINE_HEADINGS) {
+                                let indent = (h.level.saturating_sub(1) as f32) * 10.0;
+                                ui.horizontal(|ui| {
+                                    ui.add_space(indent);
+                                    let btn_resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&h.title)
+                                                    .font(if h.level == 1 {
+                                                        fonts::semibold(12.0)
+                                                    } else {
+                                                        FontId::proportional(11.5)
+                                                    })
+                                                    .color(p.text),
+                                            )
+                                            .frame_when_inactive(false),
+                                        )
+                                        .on_hover_text(format!("Jump to line {}", h.line));
+                                    if btn_resp.clicked() {
+                                        jump_to_line = Some(h.line);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("L{}", h.line))
+                                                .font(fonts::mono(10.5))
+                                                .color(p.weak_text),
+                                        );
+                                    });
+                                });
+                            }
+                            if total_headings > MAX_OUTLINE_HEADINGS {
+                                let hidden = total_headings - MAX_OUTLINE_HEADINGS;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "+{hidden} more heading{}",
+                                        if hidden == 1 { "" } else { "s" }
+                                    ))
+                                    .size(11.0)
+                                    .color(p.weak_text),
+                                );
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("Linked from ({})", backlinks.len()))
+                                .font(fonts::semibold(12.5))
+                                .color(p.text),
+                        );
+                        if backlinks.is_empty() {
+                            ui.label(
+                                RichText::new(if self.ws.settings.workspace_folder.is_some() {
+                                    "No other notes in the open folder link to this document."
+                                } else {
+                                    "Open a folder workspace to discover [[wikilink]] backlinks."
+                                })
+                                .size(11.5)
+                                .color(p.weak_text),
+                            );
+                        } else {
+                            for (name, path) in backlinks {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(name).size(12.0).color(p.accent_text),
+                                        )
+                                        .frame_when_inactive(false),
+                                    )
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    open_file_path = Some(path);
+                                }
+                            }
+                        }
+
+                        if !self.doc_cache.wikilinks.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Outgoing links ({})",
+                                    self.doc_cache.wikilinks.len()
+                                ))
+                                .font(fonts::semibold(12.5))
+                                .color(p.text),
+                            );
+                            for target in &self.doc_cache.wikilinks {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(target)
+                                                .size(12.0)
+                                                .color(p.accent_text),
+                                        )
+                                        .frame_when_inactive(false),
+                                    )
+                                    .on_hover_text(format!("Open or draft note \"{target}\""))
+                                    .clicked()
+                                {
+                                    follow_wiki = Some(target.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    SidebarTab::Info => {
+                        ui.label(
+                            RichText::new("Document inspector")
+                                .font(fonts::semibold(12.5))
+                                .color(p.text),
+                        );
+                        if let Some(tab) = self.ws.active_tab() {
+                            let tab_id = tab.id;
+                            let eol = tab.eol;
+                            let enc = tab.encoding;
+                            let lines = self.doc_cache.line_count;
+                            let words = self.doc_cache.word_count;
+                            let chars = self.doc_cache.char_count;
+                            let encoded_bytes = tab.encoded_byte_len(lines);
+                            let (line, col) = self.doc_cache.line_col(self.ws.selection.1);
+                            let sel_span = self.ws.selection.1.saturating_sub(self.ws.selection.0);
+                            let (integrity_label, integrity_color) =
+                                if tab.external != ExternalState::InSync {
+                                    ("Changed on disk", p.warn_text)
+                                } else if tab.invalid_sequences > 0 {
+                                    ("Encoding notice", p.warn_text)
+                                } else if tab.read_only {
+                                    ("Read-only file", p.warn_text)
+                                } else if tab.is_dirty() {
+                                    ("Modified · Unsaved", p.accent_text)
+                                } else if tab.path.is_some() {
+                                    ("Saved · In sync", p.ok_dot)
+                                } else {
+                                    ("Untitled draft", p.weak_text)
+                                };
+
+                            egui::Frame::NONE
+                                .fill(p.elevated)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 9))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                                    inspector_row(
+                                        ui,
+                                        p,
+                                        "State",
+                                        integrity_label,
+                                        integrity_color,
+                                        false,
+                                    );
+                                    let pos_text = if sel_span > 0 {
+                                        format!("Ln {line}, Col {col} ({sel_span} sel)")
+                                    } else {
+                                        format!("Ln {line}, Col {col}")
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Cursor").size(11.5).color(p.weak_text),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(pos_text)
+                                                                .font(fonts::mono(11.5))
+                                                                .color(p.text),
+                                                        )
+                                                        .frame_when_inactive(false),
+                                                    )
+                                                    .on_hover_text("Go to line")
+                                                    .clicked()
+                                                {
+                                                    trigger_goto = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    inspector_row(
+                                        ui,
+                                        p,
+                                        "Structure",
+                                        &format!(
+                                            "{lines} line{} · {words} word{}",
+                                            if lines == 1 { "" } else { "s" },
+                                            if words == 1 { "" } else { "s" }
+                                        ),
+                                        p.text,
+                                        true,
+                                    );
+                                    inspector_row(
+                                        ui,
+                                        p,
+                                        "Volume",
+                                        &format!(
+                                            "{chars} char{} · {}",
+                                            if chars == 1 { "" } else { "s" },
+                                            human_size(encoded_bytes)
+                                        ),
+                                        p.text,
+                                        true,
+                                    );
+
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Encoding")
+                                                .size(11.5)
+                                                .color(p.weak_text),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.menu_button(
+                                                    RichText::new(enc.label()).size(11.5),
+                                                    |ui| {
+                                                        for candidate in TextEncoding::ALL {
+                                                            if ui
+                                                                .radio(
+                                                                    candidate == enc,
+                                                                    candidate.label(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                ui.close();
+                                                                change_enc =
+                                                                    Some((tab_id, candidate));
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Endings")
+                                                .size(11.5)
+                                                .color(p.weak_text),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.menu_button(
+                                                    RichText::new(eol.label()).size(11.5),
+                                                    |ui| {
+                                                        for candidate in LineEnding::ALL {
+                                                            if ui
+                                                                .radio(
+                                                                    candidate == eol,
+                                                                    candidate.label(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                ui.close();
+                                                                change_eol =
+                                                                    Some((tab_id, candidate));
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+
+                                    if let Some(path) = &tab.path {
+                                        ui.separator();
+                                        let full = path.display().to_string();
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Location")
+                                                    .size(11.5)
+                                                    .color(p.weak_text),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if icons::button(
+                                                        ui,
+                                                        p,
+                                                        icons::Icon::Copy,
+                                                        Vec2::new(20.0, 20.0),
+                                                        false,
+                                                        "Copy full file path",
+                                                        "Copy full file path",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        copy_path_text = Some(full.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&full)
+                                                    .font(fonts::mono(10.5))
+                                                    .color(p.weak_text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
                         }
                     }
                 }
@@ -1748,10 +2756,7 @@ impl NoteStrikeApp {
         if add_tab {
             self.run_command(StudioCommand::NewTab);
         }
-        if open_dialog {
-            self.run_command(StudioCommand::OpenFile);
-        }
-        if let Some(path) = open_recent {
+        if let Some(path) = open_file_path {
             self.ws.open_paths(&[path]);
         }
         if clear_recent {
@@ -1772,11 +2777,18 @@ impl NoteStrikeApp {
             self.focus_editor = true;
             self.scroll_to_selection = true;
         }
+        if let Some(target) = follow_wiki {
+            self.ws.open_wikilink(&target);
+        }
         if open_folder_btn {
             self.run_command(StudioCommand::OpenFolder);
         }
         if close_folder_btn {
             self.run_command(StudioCommand::CloseFolder);
+        }
+        if let Some(path_text) = copy_path_text {
+            ui.ctx().copy_text(path_text);
+            self.ws.status = "Copied file path to clipboard.".into();
         }
     }
 
@@ -1784,35 +2796,34 @@ impl NoteStrikeApp {
 
     fn markdown_preview_panel(&mut self, ui: &mut egui::Ui) {
         let p = palette::for_dark(ui.visuals().dark_mode);
-        let text_snapshot = self
+        let (title, source) = self
             .ws
             .active_tab()
             .map(|t| (t.title(), t.text.clone()))
             .unwrap_or_default();
-        let (title, source) = text_snapshot;
-        let blocks = markdown::parse_blocks(&source);
+        let blocks = self.doc_cache.md_blocks(&source).to_vec();
         let mut follow_wiki: Option<String> = None;
         let mut jump_line: Option<usize> = None;
+        let mut copied_code = false;
         let mut close_preview = false;
 
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("Preview · {title}"))
-                    .strong()
-                    .size(12.5)
+                    .font(fonts::semibold(12.5))
                     .color(p.text),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("×").size(14.0).color(p.weak_text))
-                            .frame_when_inactive(false),
-                    )
-                    .on_hover_text(format!(
-                        "Close preview ({})",
-                        keys::label(keys::TOGGLE_PREVIEW)
-                    ))
-                    .clicked()
+                if icons::button(
+                    ui,
+                    p,
+                    icons::Icon::Close,
+                    Vec2::new(22.0, 22.0),
+                    false,
+                    &format!("Close preview ({})", keys::label(keys::TOGGLE_PREVIEW)),
+                    "Close Markdown preview",
+                )
+                .clicked()
                 {
                     close_preview = true;
                 }
@@ -1828,24 +2839,26 @@ impl NoteStrikeApp {
                 if blocks.is_empty() {
                     ui.label(
                         RichText::new(
-                            "Type Markdown headings (#), lists (- [x]), code fences (```), or [[WikiLinks]] to preview them live.",
+                            "Write Markdown headings, lists, code fences, or [[WikiLinks]] to preview them live.",
                         )
-                        .size(12.5)
+                        .size(13.0)
                         .color(p.weak_text),
                     );
                 }
-                for block in blocks {
+                for (block_idx, block) in blocks.iter().enumerate() {
                     match block {
                         MdBlock::Heading { level, line, spans } => {
                             let size = match level {
-                                1 => 20.0,
+                                1 => 20.5,
                                 2 => 17.0,
                                 3 => 15.0,
                                 _ => 13.5,
                             };
-                            ui.add_space(if level <= 2 { 4.0 } else { 2.0 });
+                            if block_idx > 0 {
+                                ui.add_space(if *level <= 2 { 10.0 } else { 6.0 });
+                            }
                             let resp = ui.horizontal_wrapped(|ui| {
-                                render_spans(ui, p, &spans, size, true, &mut follow_wiki);
+                                render_spans(ui, p, spans, size, true, &mut follow_wiki);
                             });
                             if resp
                                 .response
@@ -1853,57 +2866,58 @@ impl NoteStrikeApp {
                                 .on_hover_text(format!("Jump to line {line}"))
                                 .clicked()
                             {
-                                jump_line = Some(line);
+                                jump_line = Some(*line);
                             }
-                            if level <= 2 {
+                            if *level <= 2 {
                                 ui.separator();
                             }
                         }
                         MdBlock::Paragraph(spans) => {
-                            ui.horizontal_wrapped(|ui| {
-                                render_spans(ui, p, &spans, 13.5, false, &mut follow_wiki);
-                            });
+                            render_spans(ui, p, spans, 13.5, false, &mut follow_wiki);
                         }
                         MdBlock::Quote(spans) => {
-                            let frame = egui::Frame::NONE
+                            // Full-bordered tinted editorial quote (no banned left vertical bar)
+                            egui::Frame::NONE
                                 .fill(p.elevated)
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin {
-                                    left: 12,
-                                    right: 10,
-                                    top: 6,
-                                    bottom: 6,
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    render_spans_italic(ui, p, spans, 13.0, &mut follow_wiki);
                                 });
-                            let resp = frame.show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    render_spans(ui, p, &spans, 13.0, false, &mut follow_wiki);
-                                });
-                            });
-                            let r = resp.response.rect;
-                            ui.painter().rect_filled(
-                                Rect::from_min_max(
-                                    Pos2::new(r.left(), r.top() + 2.0),
-                                    Pos2::new(r.left() + 3.0, r.bottom() - 2.0),
-                                ),
-                                1.5,
-                                p.accent,
-                            );
                         }
                         MdBlock::BulletItem(spans) => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("•").strong().color(p.accent));
-                                render_spans(ui, p, &spans, 13.5, false, &mut follow_wiki);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add_space(2.0);
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
+                                icons::paint(
+                                    ui.painter(),
+                                    Rect::from_center_size(dot_rect.center(), Vec2::splat(10.0)),
+                                    icons::Icon::BulletDot,
+                                    p.accent,
+                                );
+                                ui.vertical(|ui| {
+                                    render_spans(ui, p, spans, 13.5, false, &mut follow_wiki);
+                                });
                             });
                         }
                         MdBlock::TaskItem { checked, spans } => {
-                            ui.horizontal_wrapped(|ui| {
-                                let (icon, col) = if checked {
-                                    ("☑", p.ok_dot)
-                                } else {
-                                    ("☐", p.weak_text)
-                                };
-                                ui.label(RichText::new(icon).color(col));
-                                render_spans(ui, p, &spans, 13.5, false, &mut follow_wiki);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (box_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::hover());
+                                icons::paint(
+                                    ui.painter(),
+                                    Rect::from_center_size(box_rect.center(), Vec2::splat(15.0)),
+                                    icons::Icon::CheckBox { checked: *checked },
+                                    if *checked { p.ok_dot } else { p.control_border },
+                                );
+                                ui.vertical(|ui| {
+                                    render_spans(ui, p, spans, 13.5, false, &mut follow_wiki);
+                                });
                             });
                         }
                         MdBlock::CodeBlock { lang, code } => {
@@ -1914,19 +2928,42 @@ impl NoteStrikeApp {
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    if !lang.is_empty() {
-                                        ui.label(
-                                            RichText::new(lang)
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(p.accent_text),
+                                    ui.horizontal(|ui| {
+                                        if !lang.is_empty() {
+                                            ui.label(
+                                                RichText::new(lang)
+                                                    .font(fonts::mono_bold(10.5))
+                                                    .color(p.accent_text),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if icons::button(
+                                                    ui,
+                                                    p,
+                                                    icons::Icon::Copy,
+                                                    Vec2::new(22.0, 20.0),
+                                                    false,
+                                                    "Copy code block",
+                                                    "Copy code block",
+                                                )
+                                                .clicked()
+                                                {
+                                                    ui.ctx().copy_text(code.clone());
+                                                    copied_code = true;
+                                                }
+                                            },
                                         );
-                                    }
-                                    ui.label(
-                                        RichText::new(code)
-                                            .monospace()
-                                            .size(12.5)
-                                            .color(p.editor_text),
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(code)
+                                                .font(fonts::mono(12.5))
+                                                .color(p.editor_text),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
                                     );
                                 });
                         }
@@ -1939,6 +2976,9 @@ impl NoteStrikeApp {
 
         if close_preview {
             self.ws.settings.markdown_preview = false;
+        }
+        if copied_code {
+            self.ws.status = "Copied code block to clipboard.".into();
         }
         if let Some(target) = follow_wiki {
             self.ws.open_wikilink(&target);
@@ -1970,7 +3010,7 @@ impl NoteStrikeApp {
                         let title = tab.title();
                         let dirty = tab.is_dirty();
                         let fill = if selected {
-                            p.elevated
+                            p.canvas
                         } else {
                             Color32::TRANSPARENT
                         };
@@ -1993,14 +3033,16 @@ impl NoteStrikeApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 if dirty {
-                                    let (dot, _) = ui
-                                        .allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
+                                    let (dot, _) =
+                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                                     ui.painter().circle_filled(dot.center(), 3.2, p.accent);
                                 }
                                 let text = if selected {
-                                    RichText::new(&title).strong().color(p.text)
+                                    RichText::new(&title)
+                                        .font(fonts::semibold(13.0))
+                                        .color(p.text)
                                 } else {
-                                    RichText::new(&title).color(p.weak_text)
+                                    RichText::new(&title).size(13.0).color(p.weak_text)
                                 };
                                 let response = ui
                                     .add(
@@ -2009,7 +3051,7 @@ impl NoteStrikeApp {
                                     )
                                     .on_hover_text(match &tab.path {
                                         Some(path) => path.display().to_string(),
-                                        None => "Unsaved draft".into(),
+                                        None => "Untitled draft".into(),
                                     });
                                 let accessible = format!(
                                     "Tab {} of {}: {title}{}",
@@ -2031,26 +3073,16 @@ impl NoteStrikeApp {
                                 if response.middle_clicked() {
                                     close = Some(tab.id);
                                 }
-                                let close_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("×").size(14.5).color(p.weak_text),
-                                        )
-                                        .frame_when_inactive(false)
-                                        .small(),
-                                    )
-                                    .on_hover_text(format!(
-                                        "Close tab ({})",
-                                        keys::label(keys::CLOSE_TAB)
-                                    ));
                                 let close_name = format!("Close {title}");
-                                close_btn.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
-                                        true,
-                                        &close_name,
-                                    )
-                                });
+                                let close_btn = icons::button(
+                                    ui,
+                                    p,
+                                    icons::Icon::Close,
+                                    Vec2::new(20.0, 20.0),
+                                    false,
+                                    &format!("Close tab ({})", keys::label(keys::CLOSE_TAB)),
+                                    &close_name,
+                                );
                                 if close_btn.clicked() {
                                     close = Some(tab.id);
                                 }
@@ -2073,15 +3105,15 @@ impl NoteStrikeApp {
                             );
                         }
                     }
-                    let plus = ui
-                        .add(
-                            egui::Button::new(RichText::new("+").size(15.5).color(p.weak_text))
-                                .frame_when_inactive(false),
-                        )
-                        .on_hover_text(format!("New tab ({})", keys::label(keys::NEW_TAB)));
-                    plus.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New tab")
-                    });
+                    let plus = icons::button(
+                        ui,
+                        p,
+                        icons::Icon::Plus,
+                        Vec2::new(24.0, 24.0),
+                        false,
+                        &format!("New tab ({})", keys::label(keys::NEW_TAB)),
+                        "New tab",
+                    );
                     if plus.clicked() {
                         add = true;
                     }
@@ -2111,8 +3143,12 @@ impl NoteStrikeApp {
         } else {
             230.0
         };
+        let mut do_replace_step = false;
+        let mut do_replace_all = false;
+        let mut refocus_replace = false;
+
         ui.horizontal_wrapped(|ui| {
-            let find_label = ui.label(RichText::new("Find").strong().size(12.5));
+            let find_label = ui.label(RichText::new("Find").font(fonts::semibold(12.5)));
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.ws.find.needle)
                     .desired_width(field_width)
@@ -2125,24 +3161,44 @@ impl NoteStrikeApp {
             }
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let backwards = ui.input(|i| i.modifiers.shift);
+                ui.input_mut(|i| {
+                    i.consume_key(
+                        if backwards {
+                            egui::Modifiers::SHIFT
+                        } else {
+                            egui::Modifiers::NONE
+                        },
+                        Key::Enter,
+                    );
+                });
                 self.ws.find_step(!backwards);
                 self.scroll_to_selection = true;
+                response.request_focus();
             }
-            if ui
-                .button(FIND_PREVIOUS_ICON)
-                .on_hover_text(format!(
-                    "Find previous ({})",
-                    keys::label(keys::FIND_PREVIOUS)
-                ))
-                .clicked()
+            if icons::button(
+                ui,
+                p,
+                icons::Icon::ChevronUp,
+                Vec2::new(26.0, 24.0),
+                true,
+                &format!("Find previous ({})", keys::label(keys::FIND_PREVIOUS)),
+                "Find previous",
+            )
+            .clicked()
             {
                 self.ws.find_step(false);
                 self.scroll_to_selection = true;
             }
-            if ui
-                .button(FIND_NEXT_ICON)
-                .on_hover_text(format!("Find next ({})", keys::label(keys::FIND_NEXT)))
-                .clicked()
+            if icons::button(
+                ui,
+                p,
+                icons::Icon::ChevronDown,
+                Vec2::new(26.0, 24.0),
+                true,
+                &format!("Find next ({})", keys::label(keys::FIND_NEXT)),
+                "Find next",
+            )
+            .clicked()
             {
                 self.ws.find_step(true);
                 self.scroll_to_selection = true;
@@ -2153,8 +3209,13 @@ impl NoteStrikeApp {
             if let Some(tab) = self.ws.active_tab()
                 && !self.ws.find.needle.is_empty()
             {
-                let n =
-                    search::count_matches(&tab.text, &self.ws.find.needle, self.ws.find.options);
+                let n = self.doc_cache.match_count(
+                    tab.id,
+                    tab.revision,
+                    &tab.text,
+                    &self.ws.find.needle,
+                    self.ws.find.options,
+                );
                 let (badge_text, badge_color) = if n == 0 {
                     ("No matches".to_string(), p.warn_text)
                 } else {
@@ -2163,7 +3224,11 @@ impl NoteStrikeApp {
                         p.accent_text,
                     )
                 };
-                ui.label(RichText::new(badge_text).size(12.0).color(badge_color));
+                ui.label(
+                    RichText::new(badge_text)
+                        .font(fonts::mono(12.0))
+                        .color(badge_color),
+                );
             }
             if ui
                 .button(if self.ws.find.replace_visible {
@@ -2175,28 +3240,75 @@ impl NoteStrikeApp {
             {
                 self.ws.find.replace_visible = !self.ws.find.replace_visible;
             }
-            if ui.button("×").on_hover_text("Close (Esc)").clicked() {
+            if icons::button(
+                ui,
+                p,
+                icons::Icon::Close,
+                Vec2::new(24.0, 24.0),
+                true,
+                "Close find bar (Esc)",
+                "Close find bar",
+            )
+            .clicked()
+            {
                 self.ws.find.visible = false;
                 self.focus_editor = true;
             }
         });
         if self.ws.find.replace_visible {
+            let replace_id = Id::new("notestrike-replace-input");
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label(RichText::new("Replace").strong().size(12.5));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ws.find.replacement)
-                        .desired_width(field_width)
-                        .hint_text("Replacement text…"),
-                )
-                .labelled_by(label.id);
+                let label = ui.label(RichText::new("Replace").font(fonts::semibold(12.5)));
+                let replace_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.ws.find.replacement)
+                            .id(replace_id)
+                            .desired_width(field_width)
+                            .hint_text("Replacement text…"),
+                    )
+                    .labelled_by(label.id);
+                if replace_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    ui.input_mut(|i| {
+                        i.consume_key(
+                            if shift {
+                                egui::Modifiers::SHIFT
+                            } else {
+                                egui::Modifiers::NONE
+                            },
+                            Key::Enter,
+                        );
+                    });
+                    if shift {
+                        do_replace_all = true;
+                    } else {
+                        do_replace_step = true;
+                    }
+                    refocus_replace = true;
+                }
                 if ui.button("Replace").clicked() {
-                    self.ws.replace_step();
-                    self.scroll_to_selection = true;
+                    do_replace_step = true;
                 }
                 if ui.button("Replace all").clicked() {
-                    self.ws.replace_all();
+                    do_replace_all = true;
                 }
             });
+            if refocus_replace {
+                ui.ctx().memory_mut(|m| m.request_focus(replace_id));
+            }
+        }
+        if do_replace_step {
+            self.replace_step_with_undo(ui.ctx());
+            self.scroll_to_selection = true;
+            if refocus_replace {
+                self.focus_editor = false;
+            }
+        }
+        if do_replace_all {
+            self.replace_all_with_undo(ui.ctx());
+            if refocus_replace {
+                self.focus_editor = false;
+            }
         }
     }
 
@@ -2210,7 +3322,7 @@ impl NoteStrikeApp {
         let p = palette::for_dark(ui.visuals().dark_mode);
         let mut action: Option<NoticeAction> = None;
         let notice = |ui: &mut egui::Ui, text: String| {
-            ui.label(RichText::new("⚠").strong().color(p.warn_icon));
+            icons::inline(ui, icons::Icon::Warning, 16.0, p.warn_icon);
             ui.label(RichText::new(text).color(p.notice_text));
         };
         match tab.external {
@@ -2240,16 +3352,19 @@ impl NoteStrikeApp {
         }
         if tab.invalid_sequences > 0 {
             let enc = tab.encoding;
+            let count = tab.invalid_sequences;
             ui.horizontal_wrapped(|ui| {
                 notice(
                     ui,
                     format!(
-                        "{} byte sequence(s) could not be decoded as {} and are shown as \u{FFFD}{}. Saving would replace them permanently.",
-                        tab.invalid_sequences,
+                        "{count} byte sequence{} could not be decoded as {} and {} shown as \u{FFFD}{}. Saving would replace {} permanently.",
+                        if count == 1 { "" } else { "s" },
                         enc.label(),
+                        if count == 1 { "is" } else { "are" },
                         tab.first_invalid_offset
                             .map(|o| format!(" (first at byte {o})"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        if count == 1 { "it" } else { "them" }
                     ),
                 );
                 for alt in [
@@ -2304,11 +3419,11 @@ impl NoteStrikeApp {
 
     // ----- central editor with synchronized gutter -----------------------
 
-    fn editor(&mut self, ui: &mut egui::Ui) {
+    fn editor(&mut self, ui: &mut egui::Ui, zoom_scale: f32, ui_zoom: f32) {
         let ctx = ui.ctx().clone();
         let p = palette::for_dark(ui.visuals().dark_mode);
-        let zoom_scale = self.ws.settings.zoom_percent as f32 / 100.0;
-        let font = FontId::monospace(BASE_FONT_SIZE * zoom_scale);
+        let editor_scale = zoom_scale / ui_zoom;
+        let font = FontId::monospace(BASE_FONT_SIZE * editor_scale);
         let wrap = self.ws.settings.word_wrap;
         let show_gutter = self.ws.settings.line_numbers;
 
@@ -2324,24 +3439,24 @@ impl NoteStrikeApp {
         if let Some((target, range)) = self.ws.selection_request.take()
             && target == tab_id
         {
-            ctx.memory_mut(|m| m.request_focus(id));
             let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
             state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(range.start),
                 CCursor::new(range.end),
             )));
             state.store(&ctx, id);
-            self.focus_editor = true;
             scroll_now = true;
         }
 
-        let total_lines = search::line_count(&self.ws.tabs[index].text);
+        let total_lines = self.doc_cache.line_count.max(1);
         let digits = total_lines.max(99).to_string().len();
         let max_gutter_font = 88.0 / (digits as f32 * 0.64);
-        let gutter_font_size = ((BASE_FONT_SIZE - 1.5).max(10.0) * zoom_scale).min(max_gutter_font);
+        let gutter_font_size =
+            ((BASE_FONT_SIZE - 1.5).max(10.0) * editor_scale).min(max_gutter_font);
         let gutter_font = FontId::monospace(gutter_font_size);
+        let gutter_active_font = fonts::mono_bold(gutter_font_size);
         let gutter_width = if show_gutter {
-            ((digits as f32 * gutter_font.size * 0.62) + 20.0)
+            ((digits as f32 * gutter_font.size * 0.62) + 22.0)
                 .round()
                 .min(108.0)
         } else {
@@ -2412,6 +3527,7 @@ impl NoteStrikeApp {
 
         let outer_rect = ui.max_rect();
         let tab = &mut self.ws.tabs[index];
+        let cache = &mut self.doc_cache;
         let output = scroll
             .id_salt(("notestrike-scroll", tab_id))
             .auto_shrink([false, false])
@@ -2443,13 +3559,17 @@ impl NoteStrikeApp {
                     .layouter(&mut layouter);
                 let output = edit.show(ui);
 
+                if output.response.changed() {
+                    cache.ensure(tab_id, tab.revision.wrapping_add(1), &tab.text);
+                }
+
                 let edit_rect = output.response.rect;
                 let clip = ui.clip_rect();
                 let active_cursor = output
                     .cursor_range
                     .map(|r| r.primary)
                     .unwrap_or_else(|| CCursor::new(0));
-                let active_line = search::line_col(&tab.text, usize::from(active_cursor.index)).0;
+                let active_line = cache.line_col(usize::from(active_cursor.index)).0;
 
                 // Active cursor row band
                 let cursor_rect = output
@@ -2488,8 +3608,7 @@ impl NoteStrikeApp {
                         ),
                     );
 
-                    let line_starts = search::line_starts_chars(&tab.text);
-                    for (idx_0, &char_start) in line_starts.iter().enumerate() {
+                    for (idx_0, &char_start) in cache.line_starts.iter().enumerate() {
                         let line_rect = output
                             .galley
                             .pos_from_cursor(CCursor::new(char_start))
@@ -2501,16 +3620,18 @@ impl NoteStrikeApp {
                             break;
                         }
                         let line_no = idx_0 + 1;
-                        let num_color = if line_no == active_line {
-                            p.accent
+                        let is_active = line_no == active_line;
+                        // WCAG AA: active gutter numeral uses p.accent_text (>= 4.5:1)
+                        let (num_color, num_font) = if is_active {
+                            (p.accent_text, gutter_active_font.clone())
                         } else {
-                            p.gutter_text
+                            (p.gutter_text, gutter_font.clone())
                         };
                         ui.painter().text(
                             Pos2::new(g_right - 9.0, line_rect.center().y),
                             Align2::RIGHT_CENTER,
                             line_no.to_string(),
-                            gutter_font.clone(),
+                            num_font,
                             num_color,
                         );
                     }
@@ -2529,6 +3650,60 @@ impl NoteStrikeApp {
             .inner;
 
         let response = &output.response.response;
+        let mut ctx_action: Option<EditorContextAction> = None;
+        response.context_menu(|ui| {
+            if ui
+                .add(egui::Button::new("Undo").shortcut_text(keys::label(keys::UNDO)))
+                .clicked()
+            {
+                ui.close();
+                ctx_action = Some(EditorContextAction::Undo);
+            }
+            if ui
+                .add(egui::Button::new("Redo").shortcut_text(keys::label(keys::REDO)))
+                .clicked()
+            {
+                ui.close();
+                ctx_action = Some(EditorContextAction::Redo);
+            }
+            ui.separator();
+            for (label, shortcut, op) in [
+                ("Cut", keys::CUT, ClipboardOp::Cut),
+                ("Copy", keys::COPY, ClipboardOp::Copy),
+                ("Paste", keys::PASTE, ClipboardOp::Paste),
+            ] {
+                if ui
+                    .add(egui::Button::new(label).shortcut_text(keys::label(shortcut)))
+                    .clicked()
+                {
+                    ui.close();
+                    ctx_action = Some(EditorContextAction::Clipboard(op));
+                }
+            }
+            if ui
+                .add(egui::Button::new("Select all").shortcut_text(keys::label(keys::SELECT_ALL)))
+                .clicked()
+            {
+                ui.close();
+                ctx_action = Some(EditorContextAction::SelectAll);
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Find…").shortcut_text(keys::label(keys::FIND)))
+                .clicked()
+            {
+                ui.close();
+                ctx_action = Some(EditorContextAction::Find);
+            }
+            if ui
+                .add(egui::Button::new("Go to line…").shortcut_text(keys::label(keys::GO_TO_LINE)))
+                .clicked()
+            {
+                ui.close();
+                ctx_action = Some(EditorContextAction::GoToLine);
+            }
+        });
+
         if focus || clipboard.is_some() {
             response.request_focus();
         }
@@ -2550,77 +3725,152 @@ impl NoteStrikeApp {
             self.ws.selection = (a.min(b).into(), a.max(b).into());
         }
 
-        // Non-focus-stealing quick-start hint card on a single pristine tab
+        match ctx_action {
+            Some(EditorContextAction::Undo) => self.undo_redo(&ctx, false),
+            Some(EditorContextAction::Redo) => self.undo_redo(&ctx, true),
+            Some(EditorContextAction::Clipboard(op)) => self.clipboard_request = Some(op),
+            Some(EditorContextAction::SelectAll) => {
+                let end = self.doc_cache.char_count;
+                self.ws.selection_request = Some((tab_id, 0..end));
+            }
+            Some(EditorContextAction::Find) => self.ws.show_find(false),
+            Some(EditorContextAction::GoToLine) => self.run_command(StudioCommand::GoToLine),
+            None => {}
+        }
+
+        // Genuinely interactive, non-focus-stealing quick-start card on a single
+        // pristine tab (replaces static painter.text() and banned left bar).
         if is_pristine
             && self.ws.tabs.len() == 1
             && self.ws.current_prompt().is_none()
             && !self.palette_open
-            && outer_rect.width() >= 480.0
-            && outer_rect.height() >= 260.0
+            && outer_rect.width() >= 440.0
+            && outer_rect.height() >= 240.0
         {
-            self.paint_empty_hint(ui.painter(), outer_rect, p);
+            self.empty_quick_actions(&ctx, outer_rect, p);
         }
     }
 
-    fn paint_empty_hint(&self, painter: &egui::Painter, outer: Rect, p: &palette::Palette) {
-        let card_w = 310.0_f32.min(outer.width() - 48.0);
-        let card_h = 104.0;
-        let card = Rect::from_min_size(
-            Pos2::new(
-                outer.right() - card_w - 20.0,
-                outer.bottom() - card_h - 18.0,
-            ),
-            Vec2::new(card_w, card_h),
+    fn empty_quick_actions(&mut self, ctx: &egui::Context, outer: Rect, p: &palette::Palette) {
+        let card_w = 304.0_f32.min(outer.width() - 40.0);
+        let card_h = 132.0;
+        let pos = Pos2::new(
+            outer.right() - card_w - 20.0,
+            outer.bottom() - card_h - 18.0,
         );
-        painter.rect(
-            card,
-            CornerRadius::same(7),
-            p.elevated,
-            Stroke::new(1.0, p.border),
-            StrokeKind::Inside,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(card.left(), card.top() + 8.0),
-                Pos2::new(card.left() + 3.0, card.bottom() - 8.0),
-            ),
-            1.5,
-            p.accent,
-        );
-        let rows = [
-            ("Start typing, drop a file, or use:", p.text, true),
-            (
-                &format!("{}  Open file", keys::label(keys::OPEN)),
-                p.weak_text,
-                false,
-            ),
-            (
-                &format!("{}  Command palette", keys::label(keys::COMMAND_PALETTE)),
-                p.weak_text,
-                false,
-            ),
-            (
-                &format!(
-                    "{}  Toggle workspace sidebar",
-                    keys::label(keys::TOGGLE_SIDEBAR)
-                ),
-                p.weak_text,
-                false,
-            ),
-        ];
-        for (i, (line, color, header)) in rows.iter().enumerate() {
-            let font = if *header {
-                FontId::proportional(12.5)
-            } else {
-                FontId::monospace(11.5)
-            };
-            painter.text(
-                Pos2::new(card.left() + 14.0, card.top() + 12.0 + i as f32 * 21.0),
-                Align2::LEFT_TOP,
-                line,
-                font,
-                *color,
-            );
+        let mut trigger: Option<EmptyQuickAction> = None;
+
+        egui::Area::new(Id::new("notestrike-empty-quick-actions"))
+            .fixed_pos(pos)
+            .interactable(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(p.elevated)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: p.shadow,
+                    })
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 28.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new("Start typing, drop a file, or jump in")
+                                .font(fonts::semibold(12.5))
+                                .color(p.text),
+                        );
+                        ui.add_space(2.0);
+                        let rows = [
+                            (
+                                icons::Icon::File,
+                                "Open file…",
+                                keys::label(keys::OPEN),
+                                EmptyQuickAction::OpenFile,
+                            ),
+                            (
+                                icons::Icon::Folder,
+                                "Open folder workspace…",
+                                keys::label(keys::OPEN_FOLDER),
+                                EmptyQuickAction::OpenFolder,
+                            ),
+                            (
+                                icons::Icon::Command,
+                                "Command palette",
+                                keys::label(keys::COMMAND_PALETTE),
+                                EmptyQuickAction::CommandPalette,
+                            ),
+                        ];
+                        for (icon, label, shortcut, action) in rows {
+                            let row_w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+                            let hovered = resp.hovered();
+                            let fill = if resp.is_pointer_button_down_on() {
+                                p.control_active
+                            } else if hovered {
+                                p.control_hover
+                            } else {
+                                p.control
+                            };
+                            let stroke = if hovered || resp.has_focus() {
+                                Stroke::new(1.0, p.accent)
+                            } else {
+                                Stroke::new(1.0, p.border)
+                            };
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(5),
+                                fill,
+                                stroke,
+                                StrokeKind::Inside,
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                                    Vec2::splat(13.0),
+                                ),
+                                icon,
+                                if hovered { p.accent_text } else { p.weak_text },
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 27.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(12.0),
+                                p.text,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.right() - 8.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                &shortcut,
+                                fonts::mono(10.5),
+                                p.weak_text,
+                            );
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("{label} ({shortcut})"),
+                                )
+                            });
+                            if resp.clicked() {
+                                trigger = Some(action);
+                            }
+                        }
+                    });
+            });
+
+        match trigger {
+            Some(EmptyQuickAction::OpenFile) => self.run_command(StudioCommand::OpenFile),
+            Some(EmptyQuickAction::OpenFolder) => self.run_command(StudioCommand::OpenFolder),
+            Some(EmptyQuickAction::CommandPalette) => self.open_command_palette(),
+            None => {}
         }
     }
 
@@ -2632,12 +3882,13 @@ impl NoteStrikeApp {
         };
         let p = palette::for_dark(ui.visuals().dark_mode);
         let width = ui.available_width();
-        let (line, col) = search::line_col(&tab.text, self.ws.selection.1);
+        let (line, col) = self.doc_cache.line_col(self.ws.selection.1);
         let sel_chars = self.ws.selection.1.saturating_sub(self.ws.selection.0);
-        let lines = search::line_count(&tab.text);
-        let words = search::word_count(&tab.text);
-        let chars = tab.text.chars().count();
+        let lines = self.doc_cache.line_count;
+        let words = self.doc_cache.word_count;
+        let chars = self.doc_cache.char_count;
         let dirty = tab.is_dirty();
+        let saved = tab.path.is_some();
         let has_issue = tab.external != ExternalState::InSync
             || tab.invalid_sequences > 0
             || tab.contains_nul
@@ -2666,7 +3917,7 @@ impl NoteStrikeApp {
 
             ui.separator();
 
-            ui.menu_button(RichText::new(eol.short()).size(12.0), |ui| {
+            ui.menu_button(RichText::new(eol.short()).font(fonts::mono(11.5)), |ui| {
                 ui.label(RichText::new("Line endings").small().weak());
                 for candidate in LineEnding::ALL {
                     if ui.radio(candidate == eol, candidate.label()).clicked() {
@@ -2681,7 +3932,8 @@ impl NoteStrikeApp {
             if width > 560.0 {
                 ui.separator();
                 ui.menu_button(
-                    RichText::new(format!("{}%", self.ws.settings.zoom_percent)).size(12.0),
+                    RichText::new(format!("{}%", self.ws.settings.zoom_percent))
+                        .font(fonts::mono(11.5)),
                     |ui| {
                         for preset in [75_u32, 90, 100, 110, 125, 150, 200] {
                             if ui
@@ -2709,18 +3961,31 @@ impl NoteStrikeApp {
             if width > 740.0 {
                 ui.separator();
                 let count_label = if sel_chars > 0 {
-                    format!("{sel_chars} selected · {chars} chars")
+                    format!(
+                        "{sel_chars} sel · {chars} char{}",
+                        if chars == 1 { "" } else { "s" }
+                    )
                 } else {
-                    format!("{lines} lines · {words} words")
+                    format!(
+                        "{lines} line{} · {words} word{}",
+                        if lines == 1 { "" } else { "s" },
+                        if words == 1 { "" } else { "s" }
+                    )
                 };
-                ui.label(RichText::new(count_label).size(12.0).color(p.weak_text));
+                ui.label(
+                    RichText::new(count_label)
+                        .font(fonts::mono(11.5))
+                        .color(p.weak_text),
+                );
             }
 
             ui.separator();
             if ui
                 .add(
-                    egui::Button::new(RichText::new(format!("Ln {line}, Col {col}")).size(12.0))
-                        .frame_when_inactive(false),
+                    egui::Button::new(
+                        RichText::new(format!("Ln {line}, Col {col}")).font(fonts::mono(11.5)),
+                    )
+                    .frame_when_inactive(false),
                 )
                 .on_hover_text(format!("Go to line ({})", keys::label(keys::GO_TO_LINE)))
                 .clicked()
@@ -2730,16 +3995,8 @@ impl NoteStrikeApp {
 
             ui.separator();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let dot_color = if has_issue {
-                    p.warn_icon
-                } else if dirty {
-                    p.accent
-                } else {
-                    p.ok_dot
-                };
-                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 3.4, dot_color);
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                paint_sync_dot(ui.painter(), dot_rect.center(), p, dirty, saved, has_issue);
 
                 let headline = if status.is_empty() {
                     if dirty {
@@ -2752,7 +4009,10 @@ impl NoteStrikeApp {
                 } else {
                     &status
                 };
-                ui.add(egui::Label::new(RichText::new(headline).size(12.0).color(p.weak_text)).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(headline).size(12.0).color(p.weak_text))
+                        .truncate(),
+                );
             });
         });
 
@@ -2783,6 +4043,12 @@ impl NoteStrikeApp {
                 label: "Open folder workspace (notes & wikilinks)…",
                 category: "File",
                 shortcut: label(keys::OPEN_FOLDER),
+            },
+            PaletteItem {
+                command: StudioCommand::CloseFolder,
+                label: "Close folder workspace",
+                category: "File",
+                shortcut: String::new(),
             },
             PaletteItem {
                 command: StudioCommand::ToggleMarkdownPreview,
@@ -2864,13 +4130,13 @@ impl NoteStrikeApp {
             },
             PaletteItem {
                 command: StudioCommand::ZoomIn,
-                label: "Zoom in text",
+                label: "Zoom in",
                 category: "View",
                 shortcut: label(keys::ZOOM_IN),
             },
             PaletteItem {
                 command: StudioCommand::ZoomOut,
-                label: "Zoom out text",
+                label: "Zoom out",
                 category: "View",
                 shortcut: label(keys::ZOOM_OUT),
             },
@@ -2888,7 +4154,7 @@ impl NoteStrikeApp {
             },
             PaletteItem {
                 command: StudioCommand::ThemeLight,
-                label: "Theme: Light",
+                label: "Theme: Warm Paper (Light)",
                 category: "Theme",
                 shortcut: String::new(),
             },
@@ -2911,6 +4177,12 @@ impl NoteStrikeApp {
                 shortcut: String::new(),
             },
             PaletteItem {
+                command: StudioCommand::SetEol(LineEnding::Cr),
+                label: "Line endings: Classic Mac (CR)",
+                category: "Format",
+                shortcut: String::new(),
+            },
+            PaletteItem {
                 command: StudioCommand::SetEncoding(TextEncoding::Utf8),
                 label: "Encoding: Save as UTF-8",
                 category: "Format",
@@ -2925,6 +4197,12 @@ impl NoteStrikeApp {
             PaletteItem {
                 command: StudioCommand::SetEncoding(TextEncoding::Utf16Le),
                 label: "Encoding: Save as UTF-16 LE",
+                category: "Format",
+                shortcut: String::new(),
+            },
+            PaletteItem {
+                command: StudioCommand::SetEncoding(TextEncoding::Utf16Be),
+                label: "Encoding: Save as UTF-16 BE",
                 category: "Format",
                 shortcut: String::new(),
             },
@@ -2985,102 +4263,169 @@ impl NoteStrikeApp {
 
         let mut chosen: Option<StudioCommand> = None;
         let mut dismiss = false;
+        let viewport = ctx.content_rect();
+        // Account for Modal's 32px horizontal window_margin so outer frame stays in viewport.
+        let modal_w = (viewport.width() - 56.0).clamp(210.0, 520.0);
+        let list_h = (viewport.height() - 160.0).clamp(90.0, 300.0);
 
-        let modal = egui::Modal::new(Id::new("notestrike-command-palette")).show(ctx, |ui| {
-            ui.set_width(500.0_f32.min(ctx.content_rect().width() - 32.0));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Command palette").strong().color(p.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("Esc to close").size(11.5).color(p.weak_text));
-                });
-            });
-            ui.add_space(4.0);
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.palette_query)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Type a command (save, encoding, wrap, sidebar, theme)…"),
-            );
-            if self.palette_focus_input {
-                input.request_focus();
-                self.palette_focus_input = false;
+        // Consume arrow/page/enter keys before TextEdit renders so egui's
+        // directional focus navigation never pulls focus out of the search box.
+        if !filtered.is_empty() {
+            let len = filtered.len();
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                self.palette_selected = (self.palette_selected + 1) % len;
+                self.palette_scroll_to_selected = true;
+                self.palette_focus_input = true;
             }
-            if input.changed() {
-                self.palette_selected = 0;
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                self.palette_selected = (self.palette_selected + len - 1) % len;
+                self.palette_scroll_to_selected = true;
+                self.palette_focus_input = true;
             }
-
-            if ui.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
-                self.palette_selected = (self.palette_selected + 1) % filtered.len();
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageDown)) {
+                self.palette_selected = (self.palette_selected + 6).min(len - 1);
+                self.palette_scroll_to_selected = true;
+                self.palette_focus_input = true;
             }
-            if ui.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
-                self.palette_selected =
-                    (self.palette_selected + filtered.len() - 1) % filtered.len();
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageUp)) {
+                self.palette_selected = self.palette_selected.saturating_sub(6);
+                self.palette_scroll_to_selected = true;
+                self.palette_focus_input = true;
             }
-            if ui.input(|i| i.key_pressed(Key::Enter))
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
                 && let Some(item) = filtered.get(self.palette_selected)
             {
                 chosen = Some(item.command);
             }
+        }
 
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(280.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    if filtered.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No matching commands. Clear the filter to view all actions.",
-                            )
-                            .color(p.weak_text),
-                        );
-                    }
-                    for (idx, item) in filtered.iter().enumerate() {
-                        let active = idx == self.palette_selected;
-                        let fill = if active {
-                            p.accent_soft
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let stroke = if active {
-                            Stroke::new(1.0, p.accent)
-                        } else {
-                            Stroke::NONE
-                        };
-                        let row = egui::Frame::NONE
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(item.category)
-                                            .size(11.0)
-                                            .color(p.accent_text),
-                                    );
-                                    ui.label(RichText::new(item.label).size(13.0).color(p.text));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if !item.shortcut.is_empty() {
-                                            ui.label(
-                                                RichText::new(&item.shortcut)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(p.weak_text),
-                                            );
-                                        }
+        let palette_id = Id::new("notestrike-command-palette");
+        let modal = egui::Modal::new(palette_id)
+            .area(egui::Modal::default_area(palette_id).fade_in(false))
+            .backdrop_color(Color32::from_black_alpha(135))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Command palette")
+                            .font(fonts::semibold(13.5))
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("Esc to close").size(11.5).color(p.weak_text));
+                    });
+                });
+                ui.add_space(4.0);
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .id(Id::new("notestrike-palette-input"))
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Type a command (save, encoding, wrap, sidebar, theme)…"),
+                );
+                input.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Filter commands")
+                });
+                if self.palette_focus_input || !input.has_focus() {
+                    input.request_focus();
+                    self.palette_focus_input = false;
+                }
+                if input.changed() {
+                    self.palette_selected = 0;
+                    self.palette_scroll_to_selected = true;
+                }
+
+                let pointer_moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+                let scroll_now = std::mem::take(&mut self.palette_scroll_to_selected);
+
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("notestrike-palette-scroll")
+                    .max_height(list_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No matching commands. Clear the filter to view all actions.",
+                                )
+                                .color(p.weak_text),
+                            );
+                        }
+                        for (idx, item) in filtered.iter().enumerate() {
+                            let active = idx == self.palette_selected;
+                            let fill = if active {
+                                p.accent_soft
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let stroke = if active {
+                                Stroke::new(1.0, p.accent)
+                            } else {
+                                Stroke::NONE
+                            };
+                            let row = egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        // Fixed-width category column keeps all command titles aligned.
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(52.0, 18.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(item.category)
+                                                        .font(fonts::semibold(11.0))
+                                                        .color(p.accent_text),
+                                                );
+                                            },
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(item.label).size(13.0).color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if !item.shortcut.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&item.shortcut)
+                                                            .font(fonts::mono(11.0))
+                                                            .color(p.weak_text),
+                                                    );
+                                                }
+                                            },
+                                        );
                                     });
                                 });
+                            if scroll_now && active {
+                                row.response.scroll_to_me(None);
+                            }
+                            let click = row.response.interact(Sense::click());
+                            click.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    active,
+                                    format!("{}: {}", item.category, item.label),
+                                )
                             });
-                        let click = row.response.interact(Sense::click());
-                        if click.hovered() {
-                            self.palette_selected = idx;
+                            if pointer_moved && click.hovered() {
+                                self.palette_selected = idx;
+                            }
+                            if click.clicked() {
+                                chosen = Some(item.command);
+                            }
                         }
-                        if click.clicked() {
-                            chosen = Some(item.command);
-                        }
-                    }
-                });
-        });
+                    });
+            });
 
         if modal.should_close() {
             dismiss = true;
@@ -3108,16 +4453,34 @@ impl NoteStrikeApp {
         let title_of = |ws: &Workspace, id: u64| ws.tab(id).map(|t| t.title()).unwrap_or_default();
         let mut answer: Option<Answer> = None;
 
-        let modal = egui::Modal::new(Id::new("notestrike-prompt")).show(ctx, |ui| {
-            ui.set_max_width(470.0);
+        // Clamp modal inner width strictly inside viewport (accounting for 32px
+        // Modal window_margin + 24px breathing room) so 420x600 and 360x300
+        // viewports never clip any dialog horizontally or vertically.
+        let viewport = ctx.content_rect();
+        let modal_w = (viewport.width() - 56.0).clamp(210.0, 470.0);
+        let max_scroll_h = (viewport.height() - 150.0).clamp(80.0, 340.0);
+
+        let prompt_id = Id::new("notestrike-prompt");
+        let modal = egui::Modal::new(prompt_id)
+            .area(egui::Modal::default_area(prompt_id).fade_in(false))
+            .backdrop_color(Color32::from_black_alpha(135))
+            .frame(modal_frame(p))
+            .show(ctx, |ui| {
+            ui.set_max_width(modal_w);
+            ui.set_min_width(modal_w.min(260.0));
+            let mut primary_enabled = true;
+
             let buttons: Vec<(&str, Answer)> = match &prompt {
                 Prompt::UnsavedTab { tab } => {
                     ui.heading("Unsaved changes");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "Save changes to \"{}\" before closing?",
-                        title_of(&self.ws, *tab)
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "Save changes to \"{}\" before closing?",
+                            title_of(&self.ws, *tab)
+                        ))
+                        .wrap(),
+                    );
                     vec![
                         ("Save", Answer::Save),
                         ("Don't save", Answer::DontSave),
@@ -3127,9 +4490,21 @@ impl NoteStrikeApp {
                 Prompt::UnsavedOnQuit { tabs } => {
                     ui.heading("Unsaved changes");
                     ui.add_space(4.0);
-                    ui.label(format!("{} document(s) have unsaved changes:", tabs.len()));
+                    let n = tabs.len();
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{n} document{} {} unsaved changes:",
+                            if n == 1 { "" } else { "s" },
+                            if n == 1 { "has" } else { "have" }
+                        ))
+                        .wrap(),
+                    );
                     for id in tabs {
-                        ui.label(format!("  •  {}", title_of(&self.ws, *id)));
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            icons::inline(ui, icons::Icon::BulletDot, 10.0, p.accent);
+                            ui.add(egui::Label::new(title_of(&self.ws, *id)).truncate());
+                        });
                     }
                     vec![
                         ("Save all", Answer::SaveAll),
@@ -3140,10 +4515,13 @@ impl NoteStrikeApp {
                 Prompt::ChangedOnDisk { save } => {
                     ui.heading("File changed on disk");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "{} was changed or removed by another program after you opened it. Overwrite it with your version, save your version under a new name, or cancel.",
-                        title_of(&self.ws, save.tab)
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} was changed or removed by another program after you opened it. Overwrite it with your version, save your version under a new name, or cancel.",
+                            title_of(&self.ws, save.tab)
+                        ))
+                        .wrap(),
+                    );
                     vec![
                         ("Overwrite", Answer::Overwrite),
                         ("Save as…", Answer::SaveAs),
@@ -3152,14 +4530,20 @@ impl NoteStrikeApp {
                 }
                 Prompt::LossySave { save } => {
                     let tab = self.ws.tab(save.tab);
+                    let count = tab.map_or(0, |t| t.invalid_sequences);
                     ui.heading("Undecodable bytes");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "{} contains {} byte sequence(s) that could not be decoded as {}. They are shown as \u{FFFD}, and saving writes \u{FFFD} in their place permanently.\n\nTo keep the original bytes, cancel and use File > Reopen with encoding.",
-                        title_of(&self.ws, save.tab),
-                        tab.map_or(0, |t| t.invalid_sequences),
-                        tab.map_or("UTF-8", |t| t.encoding.label())
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} contains {count} byte sequence{} that could not be decoded as {}. {} shown as \u{FFFD}, and saving writes \u{FFFD} in {} place permanently.\n\nTo keep the original bytes, cancel and use File > Reopen with encoding.",
+                            title_of(&self.ws, save.tab),
+                            if count == 1 { "" } else { "s" },
+                            tab.map_or("UTF-8", |t| t.encoding.label()),
+                            if count == 1 { "It is" } else { "They are" },
+                            if count == 1 { "its" } else { "their" }
+                        ))
+                        .wrap(),
+                    );
                     vec![
                         ("Save anyway", Answer::SaveAnyway),
                         ("Save as…", Answer::SaveAs),
@@ -3169,7 +4553,7 @@ impl NoteStrikeApp {
                 Prompt::Unrepresentable { details, .. } => {
                     ui.heading("Characters cannot be saved");
                     ui.add_space(4.0);
-                    ui.label(format!("{details}. Nothing was written."));
+                    ui.add(egui::Label::new(format!("{details}. Nothing was written.")).wrap());
                     vec![
                         ("Save as UTF-8", Answer::UseUtf8),
                         ("Cancel", Answer::Cancel),
@@ -3178,20 +4562,26 @@ impl NoteStrikeApp {
                 Prompt::ReadOnly { save } => {
                     ui.heading("Read-only file");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "{} is read-only. Save your changes under a new name?",
-                        title_of(&self.ws, save.tab)
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} is read-only. Save your changes under a new name?",
+                            title_of(&self.ws, save.tab)
+                        ))
+                        .wrap(),
+                    );
                     vec![("Save as…", Answer::SaveAs), ("Cancel", Answer::Cancel)]
                 }
                 Prompt::LargeFile { path, size } => {
                     ui.heading("Large file");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "{} is {}. NoteStrike keeps the whole file in memory, so editing may be slow.",
-                        path.display(),
-                        human_size(*size)
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} is {}. NoteStrike keeps the whole file in memory, so editing may be slow.",
+                            path.display(),
+                            human_size(*size)
+                        ))
+                        .wrap(),
+                    );
                     vec![
                         ("Open anyway", Answer::OpenAnyway),
                         ("Cancel", Answer::Cancel),
@@ -3200,44 +4590,74 @@ impl NoteStrikeApp {
                 Prompt::ConfirmReload { tab, encoding } => {
                     ui.heading("Discard unsaved changes?");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "Reloading {}{} discards your unsaved changes.",
-                        title_of(&self.ws, *tab),
-                        encoding
-                            .map(|e| format!(" as {}", e.label()))
-                            .unwrap_or_default()
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "Reloading {}{} discards your unsaved changes.",
+                            title_of(&self.ws, *tab),
+                            encoding
+                                .map(|e| format!(" as {}", e.label()))
+                                .unwrap_or_default()
+                        ))
+                        .wrap(),
+                    );
                     vec![("Reload", Answer::Reload), ("Cancel", Answer::Cancel)]
                 }
                 Prompt::Recovery { orphans } => {
-                    ui.heading("Recover unsaved work");
-                    ui.add_space(4.0);
-                    ui.label(
-                        "NoteStrike did not close normally last time. These documents can be recovered:",
-                    );
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        for orphan in orphans {
-                            let e = &orphan.entry;
-                            let kind = if e.text.is_some() {
-                                "unsaved changes"
-                            } else {
-                                "reopen"
-                            };
-                            let location = e
-                                .path
-                                .as_ref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "not saved yet".into());
-                            ui.add(egui::Label::new(format!("  •  {} ({kind})", e.title)));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("      {location}")).small().weak(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&location);
-                        }
+                    let has_unsaved = orphans.iter().any(|o| o.entry.text.is_some());
+                    ui.heading(if has_unsaved {
+                        "Recover unsaved work"
+                    } else {
+                        "Reopen previous documents"
                     });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(if has_unsaved {
+                            "NoteStrike did not close normally last time. These documents can be recovered:"
+                        } else {
+                            "NoteStrike did not close normally last time. These documents were open:"
+                        })
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(max_scroll_h.min(180.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width((modal_w - 8.0).max(200.0));
+                            for orphan in orphans {
+                                let e = &orphan.entry;
+                                let kind = if e.text.is_some() {
+                                    "unsaved changes"
+                                } else {
+                                    "reopen"
+                                };
+                                let location = e
+                                    .path
+                                    .as_ref()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| "not saved yet".into());
+                                ui.horizontal(|ui| {
+                                    icons::inline(ui, icons::Icon::BulletDot, 10.0, p.accent);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{} ({kind})", e.title))
+                                                .font(fonts::semibold(12.5))
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&location)
+                                            .font(fonts::mono(10.5))
+                                            .color(p.weak_text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&location);
+                                ui.add_space(2.0);
+                            }
+                        });
                     vec![
                         ("Restore", Answer::Restore),
                         ("Discard…", Answer::Discard),
@@ -3247,102 +4667,200 @@ impl NoteStrikeApp {
                 Prompt::ConfirmDiscardRecovery { orphans } => {
                     ui.heading("Discard recovered text?");
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "This permanently deletes NoteStrike's {} recovery cop{}. Your own files are not touched.",
-                        orphans.len(),
-                        if orphans.len() == 1 { "y" } else { "ies" }
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "This permanently deletes NoteStrike's {} recovery cop{}. Your own files are not touched.",
+                            orphans.len(),
+                            if orphans.len() == 1 { "y" } else { "ies" }
+                        ))
+                        .wrap(),
+                    );
                     vec![("Discard", Answer::Discard), ("Back", Answer::Cancel)]
                 }
                 Prompt::GoToLine => {
                     ui.heading("Go to line");
                     ui.add_space(4.0);
-                    let total = self.ws.active_tab().map_or(1, |t| search::line_count(&t.text));
+                    let total = self.doc_cache.line_count.max(1);
                     let label = ui.label(format!("Line number (1–{total}):"));
                     let field = ui
                         .add(
-                            egui::TextEdit::singleline(&mut self.goto_input).desired_width(180.0),
+                            egui::TextEdit::singleline(&mut self.goto_input)
+                                .desired_width((modal_w - 24.0).min(200.0)),
                         )
                         .labelled_by(label.id);
                     if first_frame {
                         field.request_focus();
                     }
-                    if self.ws.status.starts_with("The line number") {
-                        ui.label(RichText::new(&self.ws.status).color(ui.visuals().warn_fg_color));
+                    let trimmed = self.goto_input.trim();
+                    let valid_line = trimmed
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| (1..=total).contains(&n));
+                    primary_enabled = valid_line.is_some();
+
+                    if !trimmed.is_empty() && valid_line.is_none() {
+                        let msg = if trimmed.parse::<usize>().is_err() {
+                            format!("Enter a whole number between 1 and {total}.")
+                        } else {
+                            format!("Enter a line number between 1 and {total}.")
+                        };
+                        ui.label(RichText::new(msg).size(12.0).color(p.warn_text));
+                    } else if self.ws.status.starts_with("Line ")
+                        || self.ws.status.starts_with("Enter a line number")
+                    {
+                        ui.label(RichText::new(&self.ws.status).size(12.0).color(p.warn_text));
                     }
-                    let parsed = self.goto_input.trim().parse::<usize>();
+
                     if field.lost_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter))
-                        && let Ok(n) = parsed
+                        && let Some(n) = valid_line
                     {
                         answer = Some(Answer::GoTo(n));
                     }
                     vec![
-                        ("Go to", Answer::GoTo(parsed.unwrap_or(0))),
+                        ("Go to", Answer::GoTo(valid_line.unwrap_or(0))),
                         ("Cancel", Answer::Cancel),
                     ]
                 }
                 Prompt::Message { title, body } => {
                     ui.heading(title);
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        ui.label(body);
-                    });
+                    ui.add_space(6.0);
+                    let rows: Vec<(&str, &str)> = body
+                        .lines()
+                        .filter_map(|line| line.split_once('\t'))
+                        .collect();
+                    let is_tabular_shortcuts = !rows.is_empty() && rows.len() == body.lines().count();
+                    egui::ScrollArea::vertical()
+                        .max_height(max_scroll_h)
+                        .show(ui, |ui| {
+                            ui.set_max_width((modal_w - 8.0).max(180.0));
+                            if is_tabular_shortcuts {
+                                let key_col_w = ((modal_w - 28.0) * 0.44).clamp(90.0, 185.0);
+                                let desc_col_w = (modal_w - key_col_w - 28.0).max(80.0);
+                                egui::Grid::new("notestrike-shortcuts-grid")
+                                    .num_columns(2)
+                                    .spacing([10.0, 6.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for (shortcut, action) in rows {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(key_col_w, 0.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(shortcut)
+                                                                .font(fonts::mono(11.0))
+                                                                .color(p.accent_text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(desc_col_w, 0.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(action)
+                                                                .size(12.0)
+                                                                .color(p.text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            } else {
+                                ui.add(egui::Label::new(body).wrap());
+                            }
+                        });
                     vec![("OK", Answer::Ok)]
                 }
                 Prompt::About => {
-                    ui.vertical_centered(|ui| {
-                        if let Some(logo) = &self.logo {
-                            ui.add(
-                                egui::Image::new(logo)
-                                    .fit_to_exact_size(egui::vec2(88.0, 88.0))
-                                    .alt_text("NoteStrike geometric folded-note mark"),
-                            );
-                        }
-                        ui.add_space(4.0);
-                        ui.heading(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
-                        ui.label("Fast, byte-honest plain-text editor with atomic saves and crash recovery.");
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Part of the PWDS Strike suite by").weak());
-                        if let Some(logo) = &self.pwds_logo {
-                            // Light backing pill keeps the dark-ink PWDS mark crisp on dark studio surfaces.
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgb(0xF8, 0xFA, 0xFC))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
+                    let compact_h = viewport.height() < 420.0;
+                    let logo_side = if compact_h { 52.0 } else { 76.0 };
+                    egui::ScrollArea::vertical()
+                        .max_height(max_scroll_h + 30.0)
+                        .show(ui, |ui| {
+                            ui.set_max_width(modal_w);
+                            ui.vertical_centered(|ui| {
+                                if let Some(logo) = &self.logo {
                                     ui.add(
                                         egui::Image::new(logo)
-                                            .fit_to_exact_size(egui::vec2(120.0, 52.0))
+                                            .fit_to_exact_size(Vec2::splat(logo_side))
+                                            .alt_text("NoteStrike logo"),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                ui.heading(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
+                                ui.add(
+                                    egui::Label::new(
+                                        "Fast, byte-honest plain-text and Markdown editor with atomic saves and crash recovery.",
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("Part of the PWDS Strike suite by")
+                                        .size(12.0)
+                                        .color(p.weak_text),
+                                );
+                                ui.add_space(4.0);
+                                if let Some(mask) = &self.pwds_logo_mask {
+                                    // Tinted directly onto the studio surface (no white sticker box).
+                                    ui.add(
+                                        egui::Image::new(mask)
+                                            .fit_to_exact_size(egui::vec2(108.0, 46.0))
+                                            .tint(p.accent)
                                             .alt_text("ProWebDevSolutions logo"),
                                     );
-                                });
-                        }
-                        ui.add_space(4.0);
-                        ui.hyperlink_to("ProWebDevSolutions", "https://prowebdevsolutions.com");
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Built with Rust, egui/eframe, and rfd (MIT / Apache-2.0).")
-                                .small()
-                                .weak(),
-                        );
-                    });
+                                }
+                                ui.add_space(4.0);
+                                ui.hyperlink_to(
+                                    "ProWebDevSolutions",
+                                    "https://prowebdevsolutions.com",
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Built with Rust, egui/eframe, and rfd (MIT / Apache-2.0).",
+                                    )
+                                    .small()
+                                    .color(p.weak_text),
+                                );
+                            });
+                        });
                     vec![("OK", Answer::Ok)]
                 }
             };
 
-            ui.add_space(14.0);
+            ui.add_space(10.0);
+            let btn_min_w = if modal_w < 330.0 { 62.0 } else { 88.0 };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 for (index, (label, value)) in buttons.iter().enumerate().rev() {
-                    let button = if index == 0 {
-                        egui::Button::new(RichText::new(*label).strong().color(p.text))
-                            .fill(p.accent_soft)
-                            .stroke(Stroke::new(1.2, p.accent))
+                    let is_primary = index == 0;
+                    let enabled = !is_primary || primary_enabled;
+                    let button = if is_primary {
+                        egui::Button::new(
+                            RichText::new(*label)
+                                .font(fonts::semibold(13.0))
+                                .color(if enabled { p.text } else { p.weak_text }),
+                        )
+                        .fill(if enabled { p.accent_soft } else { p.control })
+                        .stroke(Stroke::new(
+                            1.2,
+                            if enabled { p.accent } else { p.border },
+                        ))
                     } else {
                         egui::Button::new(*label)
                     };
-                    let response = ui.add(button.min_size(egui::vec2(92.0, 30.0)));
-                    if index == 0 && first_frame && !matches!(prompt, Prompt::GoToLine) {
+                    let response = ui.add_enabled(enabled, button.min_size(Vec2::new(btn_min_w, 30.0)));
+                    if is_primary && enabled && first_frame && !matches!(prompt, Prompt::GoToLine) {
                         response.request_focus();
                     }
                     if response.clicked() {
@@ -3365,6 +4883,86 @@ impl NoteStrikeApp {
             }
             self.ws.answer(answer, self.dialogs.as_mut());
             self.focus_editor = self.ws.current_prompt().is_none();
+        }
+    }
+
+    // ----- async background maintenance (zero UI-thread disk stalls) -----
+
+    fn poll_background_io(&mut self, ctx: &egui::Context, now: Instant) {
+        // 1. Poll in-flight folder workspace scan
+        if let Some(rx) = &self.folder_scan_rx {
+            match rx.try_recv() {
+                Ok((folder, notes)) => {
+                    self.ws.apply_folder_scan(&folder, notes);
+                    self.folder_scan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_scan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.capture.is_none()
+            && self.folder_scan_rx.is_none()
+            && let Some(folder) = self.ws.take_folder_scan_needed()
+        {
+            let (tx, rx) = mpsc::channel();
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let notes = markdown::scan_folder(&folder);
+                let _ = tx.send((folder, notes));
+                repaint_ctx.request_repaint();
+            });
+            self.folder_scan_rx = Some(rx);
+        }
+
+        // 2. Poll in-flight external disk-change check
+        if let Some(rx) = &self.disk_check_rx {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.ws.apply_disk_check_results(results);
+                    self.disk_check_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.disk_check_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 3. Flush debounced crash-recovery journals
+        self.ws.flush_due_journals(now);
+
+        // 4. Kick off non-blocking external disk check every DISK_CHECK_INTERVAL
+        if self.capture.is_none()
+            && self.disk_check_rx.is_none()
+            && self
+                .last_disk_poll
+                .is_none_or(|at| now.duration_since(at) >= DISK_CHECK_INTERVAL)
+        {
+            let targets = self.ws.disk_check_targets();
+            self.last_disk_poll = Some(now);
+            if !targets.is_empty() {
+                let (tx, rx) = mpsc::channel();
+                let repaint_ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let mut out = Vec::with_capacity(targets.len());
+                    let mut any_changed = false;
+                    for (id, path, snapshot) in targets {
+                        if let Ok((state, fresh)) = document::disk_state(&path, &snapshot) {
+                            if state != DiskState::Unchanged {
+                                any_changed = true;
+                            }
+                            out.push((id, state, fresh));
+                        }
+                    }
+                    let _ = tx.send(out);
+                    if any_changed {
+                        repaint_ctx.request_repaint();
+                    }
+                });
+                self.disk_check_rx = Some(rx);
+            }
         }
     }
 
@@ -3424,18 +5022,243 @@ impl NoteStrikeApp {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EditorContextAction {
+    Undo,
+    Redo,
+    Clipboard(ClipboardOp),
+    SelectAll,
+    Find,
+    GoToLine,
+}
+
+#[derive(Clone, Copy)]
+enum EmptyQuickAction {
+    OpenFile,
+    OpenFolder,
+    CommandPalette,
+}
+
+fn modal_frame(p: &palette::Palette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(p.elevated)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16))
+        .shadow(Shadow {
+            offset: [0, 10],
+            blur: 24,
+            spread: 0,
+            color: p.shadow,
+        })
+}
+
+fn toggle_chip(
+    ui: &mut egui::Ui,
+    p: &palette::Palette,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .font(if active {
+                fonts::semibold(12.0)
+            } else {
+                FontId::proportional(12.0)
+            })
+            .color(p.text),
+    )
+    .fill(if active { p.accent_soft } else { p.control })
+    .stroke(Stroke::new(
+        1.0,
+        if active { p.accent } else { p.control_border },
+    ));
+    let resp = ui.add(btn).on_hover_text(tooltip);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    resp
+}
+
+/// Paints an honest semantic sync indicator:
+/// - Warning issue -> amber filled dot
+/// - Unsaved dirty -> Strike orange filled dot
+/// - Saved & in sync -> green filled dot
+/// - Pristine untitled draft -> muted hollow ring (never falsely green)
+fn paint_sync_dot(
+    painter: &egui::Painter,
+    center: Pos2,
+    p: &palette::Palette,
+    dirty: bool,
+    saved: bool,
+    has_issue: bool,
+) {
+    if has_issue {
+        painter.circle_filled(center, 3.3, p.warn_icon);
+    } else if dirty {
+        painter.circle_filled(center, 3.3, p.accent);
+    } else if saved {
+        painter.circle_filled(center, 3.3, p.ok_dot);
+    } else {
+        painter.circle_stroke(center, 3.1, Stroke::new(1.3, p.weak_text));
+    }
+}
+
+/// Formats a parent directory path keeping its trailing segments legible
+/// instead of collapsing to a bare ellipsis.
+fn compact_parent_path(path: &Path, max_chars: usize) -> String {
+    let full = path.display().to_string();
+    let count = full.chars().count();
+    if count <= max_chars || max_chars < 6 {
+        return full;
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let parts: Vec<&str> = full.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        let last_two = format!(
+            "…{sep}{}{sep}{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        );
+        if last_two.chars().count() <= max_chars {
+            return last_two;
+        }
+    }
+    if let Some(last) = parts.last() {
+        let single = format!("…{sep}{last}");
+        if single.chars().count() <= max_chars {
+            return single;
+        }
+    }
+    let tail: String = full
+        .chars()
+        .rev()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
 fn inspector_row(
     ui: &mut egui::Ui,
     p: &palette::Palette,
     label: &str,
     value: &str,
     value_color: Color32,
+    monospace: bool,
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(11.5).color(p.weak_text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(value).size(11.5).color(value_color)).truncate());
+            let rt = if monospace {
+                RichText::new(value)
+                    .font(fonts::mono(11.5))
+                    .color(value_color)
+            } else {
+                RichText::new(value).size(11.5).color(value_color)
+            };
+            ui.add(egui::Label::new(rt).truncate());
         });
+    });
+}
+
+fn append_span_to_job(
+    job: &mut LayoutJob,
+    p: &palette::Palette,
+    span: &InlineSpan,
+    size: f32,
+    bold_base: bool,
+    italic_base: bool,
+) {
+    match span {
+        InlineSpan::Text(t) => {
+            let font = if bold_base {
+                fonts::bold(size)
+            } else if italic_base {
+                fonts::italic(size)
+            } else {
+                FontId::proportional(size)
+            };
+            job.append(t, 0.0, TextFormat::simple(font, p.text));
+        }
+        InlineSpan::Bold(t) => {
+            job.append(t, 0.0, TextFormat::simple(fonts::bold(size), p.text));
+        }
+        InlineSpan::Italic(t) => {
+            job.append(t, 0.0, TextFormat::simple(fonts::italic(size), p.text));
+        }
+        InlineSpan::Code(c) => {
+            let mut fmt = TextFormat::simple(fonts::mono((size - 1.0).max(11.0)), p.accent_text);
+            fmt.background = p.control;
+            job.append(&format!(" {c} "), 0.0, fmt);
+        }
+        InlineSpan::Link { .. } | InlineSpan::WikiLink(_) => {}
+    }
+}
+
+fn render_spans_inner(
+    ui: &mut egui::Ui,
+    p: &palette::Palette,
+    spans: &[InlineSpan],
+    size: f32,
+    bold_base: bool,
+    italic_base: bool,
+    follow_wiki: &mut Option<String>,
+) {
+    let has_interactive = spans
+        .iter()
+        .any(|s| matches!(s, InlineSpan::Link { .. } | InlineSpan::WikiLink(_)));
+
+    if !has_interactive {
+        let mut job = LayoutJob::default();
+        for span in spans {
+            append_span_to_job(&mut job, p, span, size, bold_base, italic_base);
+        }
+        ui.add(egui::Label::new(job).wrap());
+        return;
+    }
+
+    // Coalesce contiguous text/bold/italic/code runs into LayoutJobs with tight
+    // horizontal spacing around interactive links and [[WikiLink]] chips.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().button_padding = Vec2::new(6.0, 1.5);
+        let mut run = LayoutJob::default();
+        let flush = |ui: &mut egui::Ui, job: &mut LayoutJob| {
+            if !job.is_empty() {
+                ui.add(egui::Label::new(std::mem::take(job)).wrap());
+            }
+        };
+        for span in spans {
+            match span {
+                InlineSpan::Link { label, url } => {
+                    flush(ui, &mut run);
+                    ui.hyperlink_to(RichText::new(label).size(size), url);
+                }
+                InlineSpan::WikiLink(target) => {
+                    flush(ui, &mut run);
+                    let display = target.split('|').next_back().unwrap_or(target).trim();
+                    let btn = egui::Button::new(
+                        RichText::new(format!("[[{display}]]"))
+                            .font(fonts::semibold((size - 1.5).max(11.0)))
+                            .color(p.accent_text),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(p.accent_soft)
+                    .stroke(Stroke::new(1.0, p.accent));
+                    if ui
+                        .add(btn)
+                        .on_hover_text(format!("Open or draft note \"{target}\""))
+                        .clicked()
+                    {
+                        *follow_wiki = Some(target.clone());
+                    }
+                }
+                other => append_span_to_job(&mut run, p, other, size, bold_base, italic_base),
+            }
+        }
+        flush(ui, &mut run);
     });
 }
 
@@ -3447,49 +5270,17 @@ fn render_spans(
     bold_base: bool,
     follow_wiki: &mut Option<String>,
 ) {
-    for span in spans {
-        match span {
-            InlineSpan::Text(t) => {
-                let rt = RichText::new(t).size(size).color(p.text);
-                ui.label(if bold_base { rt.strong() } else { rt });
-            }
-            InlineSpan::Bold(t) => {
-                ui.label(RichText::new(t).size(size).strong().color(p.text));
-            }
-            InlineSpan::Italic(t) => {
-                ui.label(RichText::new(t).size(size).italics().color(p.text));
-            }
-            InlineSpan::Code(c) => {
-                ui.label(
-                    RichText::new(c)
-                        .monospace()
-                        .size((size - 1.0).max(11.0))
-                        .background_color(p.control)
-                        .color(p.accent_text),
-                );
-            }
-            InlineSpan::Link { label, url } => {
-                ui.hyperlink_to(RichText::new(label).size(size), url);
-            }
-            InlineSpan::WikiLink(target) => {
-                let display = target.split('|').next_back().unwrap_or(target).trim();
-                let btn = egui::Button::new(
-                    RichText::new(format!("[[{display}]]"))
-                        .size((size - 0.5).max(11.5))
-                        .color(p.accent_text),
-                )
-                .fill(p.accent_soft)
-                .stroke(Stroke::new(1.0, p.accent));
-                if ui
-                    .add(btn)
-                    .on_hover_text(format!("Open or draft note \"{target}\""))
-                    .clicked()
-                {
-                    *follow_wiki = Some(target.clone());
-                }
-            }
-        }
-    }
+    render_spans_inner(ui, p, spans, size, bold_base, false, follow_wiki);
+}
+
+fn render_spans_italic(
+    ui: &mut egui::Ui,
+    p: &palette::Palette,
+    spans: &[InlineSpan],
+    size: f32,
+    follow_wiki: &mut Option<String>,
+) {
+    render_spans_inner(ui, p, spans, size, false, true, follow_wiki);
 }
 
 impl eframe::App for NoteStrikeApp {
@@ -3517,6 +5308,12 @@ impl eframe::App for NoteStrikeApp {
         }
 
         self.handle_shortcuts(&ctx);
+        let (zoom_scale, ui_zoom) = self.apply_zoom(&ctx);
+
+        // Refresh memoized document cache once per frame (O(1) when unchanged)
+        if let Some(tab) = self.ws.active_tab() {
+            self.doc_cache.ensure(tab.id, tab.revision, &tab.text);
+        }
 
         let p = palette::for_dark(ui.visuals().dark_mode);
         let can_show_sidebar = ui.max_rect().width() >= SIDEBAR_MIN_VIEWPORT_WIDTH;
@@ -3526,6 +5323,7 @@ impl eframe::App for NoteStrikeApp {
             .frame(
                 egui::Frame::NONE
                     .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
                     .inner_margin(Margin::symmetric(10, 5)),
             )
             .show(ui, |ui| self.studio_header(ui, can_show_sidebar));
@@ -3536,6 +5334,7 @@ impl eframe::App for NoteStrikeApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(p.panel)
+                        .stroke(Stroke::new(1.0, p.border))
                         .inner_margin(Margin::symmetric(10, 4)),
                 )
                 .show(ui, |ui| self.status_bar(ui));
@@ -3546,8 +5345,8 @@ impl eframe::App for NoteStrikeApp {
             let mut sidebar_open = self.ws.settings.sidebar_open;
             egui::Panel::left("notestrike-sidebar")
                 .resizable(true)
-                .default_size(238.0)
-                .size_range(184.0..=380.0)
+                .default_size(246.0)
+                .size_range(196.0..=380.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(p.panel)
@@ -3605,12 +5404,12 @@ impl eframe::App for NoteStrikeApp {
         if can_show_preview && self.ws.settings.markdown_preview {
             egui::Panel::right("notestrike-preview")
                 .resizable(true)
-                .default_size(340.0)
-                .size_range(220.0..=620.0)
+                .default_size(360.0)
+                .size_range(220.0..=640.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(p.panel)
-                        .inner_margin(Margin::symmetric(12, 10)),
+                        .inner_margin(Margin::symmetric(14, 10)),
                 )
                 .show(ui, |ui| self.markdown_preview_panel(ui));
         }
@@ -3618,15 +5417,22 @@ impl eframe::App for NoteStrikeApp {
         // 8. Central Monospace Editor + Synchronized Line-Number Gutter
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.canvas))
-            .show(ui, |ui| self.editor(ui));
+            .show(ui, |ui| self.editor(ui, zoom_scale, ui_zoom));
 
         self.command_palette(&ctx);
         self.prompts(&ctx);
 
         ctx.send_viewport_cmd(ViewportCommand::Title(self.window_title()));
-        self.ws.tick(Instant::now());
+        self.poll_background_io(&ctx, Instant::now());
         self.persist_settings();
-        ctx.request_repaint_after(Duration::from_millis(500));
+
+        // Only wake on a timer when pending recovery journals or saved disk
+        // files require periodic polling (zero idle CPU on clean drafts).
+        if self.ws.has_pending_journal() || self.folder_scan_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if self.ws.has_disk_tabs() {
+            ctx.request_repaint_after(DISK_CHECK_INTERVAL);
+        }
 
         if self.ws.quit_approved() && !self.closing {
             self.closing = true;
@@ -3684,9 +5490,6 @@ mod desktop_theme {
     }
 }
 
-const FIND_PREVIOUS_ICON: &str = "⏶";
-const FIND_NEXT_ICON: &str = "⏷";
-
 const SYSTEM_THEME_LABEL: &str = if cfg!(windows) {
     "System (follow Windows)"
 } else if cfg!(target_os = "macos") {
@@ -3695,85 +5498,282 @@ const SYSTEM_THEME_LABEL: &str = if cfg!(windows) {
     "System (follow desktop)"
 };
 
-type FontCandidates = [(&'static str, &'static [&'static str], egui::FontFamily); 2];
+struct SystemFontSpec {
+    key: &'static str,
+    paths: &'static [&'static str],
+    family: &'static str,
+    is_mono: bool,
+}
 
 #[cfg(windows)]
-const SYSTEM_FONTS: FontCandidates = [
-    (
-        "system-ui",
-        &["C:\\Windows\\Fonts\\segoeui.ttf"],
-        egui::FontFamily::Proportional,
-    ),
-    (
-        "system-mono",
-        &[
+const SYSTEM_FONTS: &[SystemFontSpec] = &[
+    SystemFontSpec {
+        key: "system-ui",
+        paths: &["C:\\Windows\\Fonts\\segoeui.ttf"],
+        family: "",
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-semibold",
+        paths: &[
+            "C:\\Windows\\Fonts\\seguisb.ttf",
+            "C:\\Windows\\Fonts\\segoeuib.ttf",
+        ],
+        family: fonts::SEMIBOLD,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-bold",
+        paths: &[
+            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            "C:\\Windows\\Fonts\\seguisb.ttf",
+        ],
+        family: fonts::BOLD,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-italic",
+        paths: &["C:\\Windows\\Fonts\\segoeuii.ttf"],
+        family: fonts::ITALIC,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-mono",
+        paths: &[
             "C:\\Windows\\Fonts\\CascadiaMono.ttf",
             "C:\\Windows\\Fonts\\consola.ttf",
         ],
-        egui::FontFamily::Monospace,
-    ),
+        family: "",
+        is_mono: true,
+    },
+    SystemFontSpec {
+        key: "system-mono-bold",
+        paths: &[
+            "C:\\Windows\\Fonts\\consolab.ttf",
+            "C:\\Windows\\Fonts\\CascadiaMono.ttf",
+        ],
+        family: fonts::MONO_BOLD,
+        is_mono: true,
+    },
 ];
 
 #[cfg(all(unix, not(target_os = "macos")))]
-const SYSTEM_FONTS: FontCandidates = [
-    (
-        "system-ui",
-        &[
+const SYSTEM_FONTS: &[SystemFontSpec] = &[
+    SystemFontSpec {
+        key: "system-ui",
+        paths: &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ],
-        egui::FontFamily::Proportional,
-    ),
-    (
-        "system-mono",
-        &[
+        family: "",
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-semibold",
+        paths: &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ],
+        family: fonts::SEMIBOLD,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-bold",
+        paths: &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ],
+        family: fonts::BOLD,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-italic",
+        paths: &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+        ],
+        family: fonts::ITALIC,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-mono",
+        paths: &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         ],
-        egui::FontFamily::Monospace,
-    ),
+        family: "",
+        is_mono: true,
+    },
+    SystemFontSpec {
+        key: "system-mono-bold",
+        paths: &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        ],
+        family: fonts::MONO_BOLD,
+        is_mono: true,
+    },
 ];
 
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-const SYSTEM_FONTS: FontCandidates = [
-    ("system-ui", &[], egui::FontFamily::Proportional),
-    ("system-mono", &[], egui::FontFamily::Monospace),
+#[cfg(target_os = "macos")]
+const SYSTEM_FONTS: &[SystemFontSpec] = &[
+    SystemFontSpec {
+        key: "system-ui",
+        paths: &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+        ],
+        family: "",
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-semibold",
+        paths: &[
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+        ],
+        family: fonts::SEMIBOLD,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-bold",
+        paths: &[
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+        ],
+        family: fonts::BOLD,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-ui-italic",
+        paths: &[
+            "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+            "/Library/Fonts/Arial Italic.ttf",
+        ],
+        family: fonts::ITALIC,
+        is_mono: false,
+    },
+    SystemFontSpec {
+        key: "system-mono",
+        paths: &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        ],
+        family: "",
+        is_mono: true,
+    },
+    SystemFontSpec {
+        key: "system-mono-bold",
+        paths: &[
+            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+            "/System/Library/Fonts/SFNSMono.ttf",
+        ],
+        family: fonts::MONO_BOLD,
+        is_mono: true,
+    },
 ];
+
+/// Install native OS proportional, SemiBold, Bold, Italic, Monospace, and
+/// MonoBold font families onto `ctx`. Call inside the `eframe` creation
+/// callback so Frame 1 renders with real weights immediately.
+pub fn configure_fonts(ctx: &egui::Context) {
+    install_system_fonts(ctx);
+}
 
 fn install_system_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let mut changed = false;
-    for (name, paths, family) in SYSTEM_FONTS {
-        if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
-            fonts
-                .font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
+    let mut defs = egui::FontDefinitions::default();
+    let base_prop = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let base_mono = defs
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    // Always seed custom named weight families with full fallback chains so
+    // they work identically even on minimal headless containers.
+    for (name, fallback) in [
+        (fonts::SEMIBOLD, &base_prop),
+        (fonts::BOLD, &base_prop),
+        (fonts::ITALIC, &base_prop),
+        (fonts::MONO_BOLD, &base_mono),
+    ] {
+        defs.families
+            .insert(FontFamily::Name(name.into()), fallback.clone());
+    }
+
+    for spec in SYSTEM_FONTS {
+        if let Some(bytes) = spec.paths.iter().find_map(|p| std::fs::read(p).ok()) {
+            defs.font_data
+                .insert(spec.key.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let family = if spec.family.is_empty() {
+                if spec.is_mono {
+                    FontFamily::Monospace
+                } else {
+                    FontFamily::Proportional
+                }
+            } else {
+                FontFamily::Name(spec.family.into())
+            };
+            defs.families
                 .entry(family)
                 .or_default()
-                .insert(0, name.into());
-            changed = true;
+                .insert(0, spec.key.into());
         }
     }
-    if fonts.font_data.contains_key("system-ui") {
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
+
+    if defs.font_data.contains_key("system-ui") {
+        defs.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("system-ui".into());
+        defs.families
+            .entry(FontFamily::Name(fonts::MONO_BOLD.into()))
             .or_default()
             .push("system-ui".into());
     }
-    if changed {
-        ctx.set_fonts(fonts);
-    }
+    ctx.set_fonts(defs);
 }
 
 fn load_texture(ctx: &egui::Context, name: &str, png: &[u8]) -> Option<egui::TextureHandle> {
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .ok()?
         .to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+/// Converts a single-color alpha-masked PNG (such as the PWDS wordmark) into
+/// a pure-white alpha mask so `.tint(color)` renders cleanly on any theme
+/// surface without a rectangular backing box.
+fn load_alpha_mask_texture(
+    ctx: &egui::Context,
+    name: &str,
+    png: &[u8],
+) -> Option<egui::TextureHandle> {
+    let mut image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    for pixel in image.pixels_mut() {
+        pixel[0] = 255;
+        pixel[1] = 255;
+        pixel[2] = 255;
+    }
     let size = [image.width() as usize, image.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
@@ -4078,6 +6078,31 @@ mod tests {
         assert_eq!(app.ws.selection, (4, 7));
     }
 
+    #[test]
+    fn compact_parent_path_preserves_meaningful_segments() {
+        let path = Path::new("C:\\Users\\Developer\\Projects\\StrikeSuite\\NoteStrike");
+        let compact = compact_parent_path(path, 26);
+        assert!(!compact.eq("…"));
+        assert!(compact.contains("NoteStrike"));
+        assert!(compact.chars().count() <= 26);
+    }
+
+    #[test]
+    fn replace_all_is_cleanly_undoable_via_ctrl_z() {
+        let mut app = app_with(Scripted::default());
+        let ctx = egui::Context::default();
+        app.ws.active_tab_mut().unwrap().text = "foo bar foo baz foo".into();
+        frame(&mut app, &ctx, vec![], false);
+        app.ws.find.needle = "foo".into();
+        app.ws.find.replacement = "qux".into();
+        app.replace_all_with_undo(&ctx);
+        assert_eq!(app.ws.active_tab().unwrap().text, "qux bar qux baz qux");
+        app.undo_redo(&ctx, false);
+        assert_eq!(app.ws.active_tab().unwrap().text, "foo bar foo baz foo");
+        app.undo_redo(&ctx, true);
+        assert_eq!(app.ws.active_tab().unwrap().text, "qux bar qux baz qux");
+    }
+
     fn luminance(c: Color32) -> f64 {
         let lin = |v: u8| {
             let s = f64::from(v) / 255.0;
@@ -4139,6 +6164,12 @@ mod tests {
                 ("weak text on panel", p.weak_text, p.panel),
                 ("weak text on elevated", p.weak_text, p.elevated),
                 ("line-number gutter text", p.gutter_text, p.gutter_bg),
+                ("active line number on gutter", p.accent_text, p.gutter_bg),
+                (
+                    "active line number on active line",
+                    p.accent_text,
+                    p.active_line_bg,
+                ),
                 ("accent text on panel", p.accent_text, p.panel),
                 ("accent text on elevated", p.accent_text, p.elevated),
                 ("markdown code span text", p.accent_text, p.control),
@@ -4148,15 +6179,33 @@ mod tests {
                 ("banner text", p.notice_text, p.notice_bg),
                 ("button text", p.text, p.control),
                 ("hovered button text", p.text, p.control_hover),
+                (
+                    "primary button text on accent_soft",
+                    p.text,
+                    over(p.accent_soft, p.elevated),
+                ),
             ];
             for (what, fg, bg) in text_pairs {
                 let ratio = contrast(fg, bg);
                 assert!(ratio >= 4.5, "{theme:?}: {what} contrast {ratio:.2} < 4.5");
             }
+            // WCAG 2.1 AA 1.4.11 Non-Text Contrast (>= 3.0:1 for controls & borders)
             let ui_pairs = [
                 ("banner warning icon", p.warn_icon, p.notice_bg),
                 ("strike accent on canvas", p.accent, p.canvas),
                 ("strike accent on panel", p.accent, p.panel),
+                ("strike accent on elevated", p.accent, p.elevated),
+                (
+                    "control border on elevated (checkboxes)",
+                    p.control_border,
+                    p.elevated,
+                ),
+                ("control border on panel", p.control_border, p.panel),
+                (
+                    "control border on control fill",
+                    p.control_border,
+                    p.control,
+                ),
             ];
             for (what, fg, bg) in ui_pairs {
                 let ratio = contrast(fg, bg);

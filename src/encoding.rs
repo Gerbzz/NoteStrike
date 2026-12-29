@@ -88,8 +88,9 @@ impl std::fmt::Display for Unrepresentable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} character(s) cannot be written as {} (first: {:?} at character {})",
+            "{} character{} cannot be written as {} (first: {:?} at character {})",
             self.count,
+            if self.count == 1 { "" } else { "s" },
             self.encoding.label(),
             self.first,
             self.first_char_index + 1

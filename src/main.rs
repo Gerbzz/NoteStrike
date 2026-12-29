@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eframe::egui;
-use notestrike::native_ui::{self, NativeDialogs, NoteStrikeApp};
+use notestrike::native_ui::{self, NativeDialogs, NoteStrikeApp, SidebarTab};
 use notestrike::paths::AppDirs;
 use notestrike::recovery::RecoveryStore;
 use notestrike::workspace::{Settings, Workspace};
@@ -44,16 +44,37 @@ fn main() -> ExitCode {
     let mut find: Option<(String, String)> = None;
     let mut about = false;
     let mut palette = false;
+    let mut preview = false;
+    let mut folder: Option<PathBuf> = None;
+    let mut sidebar_tab: Option<SidebarTab> = None;
     if capture.is_some() {
-        if args.first().is_some_and(|a| a == "--find") && args.len() >= 3 {
-            find = Some((args[1].clone(), args[2].clone()));
-            args.drain(..3);
-        } else if args.first().is_some_and(|a| a == "--about") {
-            about = true;
-            args.drain(..1);
-        } else if args.first().is_some_and(|a| a == "--palette") {
-            palette = true;
-            args.drain(..1);
+        while let Some(flag) = args.first().map(String::as_str) {
+            if flag == "--find" && args.len() >= 3 {
+                find = Some((args[1].clone(), args[2].clone()));
+                args.drain(..3);
+            } else if flag == "--about" {
+                about = true;
+                args.drain(..1);
+            } else if flag == "--palette" {
+                palette = true;
+                args.drain(..1);
+            } else if flag == "--preview" {
+                preview = true;
+                args.drain(..1);
+            } else if flag == "--folder" && args.len() >= 2 {
+                folder = Some(PathBuf::from(&args[1]));
+                args.drain(..2);
+            } else if flag == "--sidebar-tab" && args.len() >= 2 {
+                sidebar_tab = match args[1].to_ascii_lowercase().as_str() {
+                    "files" => Some(SidebarTab::Files),
+                    "outline" => Some(SidebarTab::Outline),
+                    "info" => Some(SidebarTab::Info),
+                    _ => None,
+                };
+                args.drain(..2);
+            } else {
+                break;
+            }
         }
     }
     let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
@@ -83,6 +104,13 @@ fn main() -> ExitCode {
     {
         ws.restore_clean_session(session_file);
     }
+    if let Some(dir) = folder {
+        ws.set_workspace_folder(Some(dir));
+        ws.settings.sidebar_open = true;
+    }
+    if preview {
+        ws.settings.markdown_preview = true;
+    }
     if let Some((needle, replacement)) = find {
         ws.find.needle = needle;
         ws.find.replacement = replacement;
@@ -95,6 +123,9 @@ fn main() -> ExitCode {
     }
 
     let mut app = NoteStrikeApp::new(ws, Box::new(NativeDialogs), settings_path);
+    if let Some(tab) = sidebar_tab {
+        app.set_sidebar_tab(tab);
+    }
     if palette {
         app.open_command_palette();
     }
@@ -117,7 +148,10 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "NoteStrike",
         options,
-        Box::new(move |_cc| Ok(Box::new(app))),
+        Box::new(move |cc| {
+            native_ui::configure_fonts(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     ) {
         Ok(()) => match capture_result {
             None => ExitCode::SUCCESS,

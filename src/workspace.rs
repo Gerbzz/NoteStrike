@@ -83,6 +83,27 @@ impl Tab {
         self.path.is_none() && self.text.is_empty() && !self.dirty
     }
 
+    /// Exact byte size that would be written to disk using the tab's active
+    /// encoding, BOM setting, and line endings, without allocating.
+    pub fn encoded_byte_len(&self, line_count: usize) -> u64 {
+        let newlines = line_count.saturating_sub(1);
+        let crlf_extra = if self.eol == LineEnding::CrLf {
+            newlines
+        } else {
+            0
+        };
+        let total = match self.encoding {
+            TextEncoding::Utf8 => self.text.len() + crlf_extra,
+            TextEncoding::Utf8Bom => 3 + self.text.len() + crlf_extra,
+            TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
+                let bom = if self.utf16_bom { 2 } else { 0 };
+                bom + 2 * (self.text.encode_utf16().count() + crlf_extra)
+            }
+            TextEncoding::Windows1252 => self.text.chars().count() + crlf_extra,
+        };
+        total as u64
+    }
+
     fn recompute_dirty(&mut self) {
         self.dirty = self.forced_dirty
             || self.text != self.saved_text
@@ -376,13 +397,14 @@ pub struct Workspace {
     pub selection_request: Option<(u64, Range<usize>)>,
     pub settings: Settings,
     pub folder_notes: Vec<FolderNote>,
+    folder_scan_needed: bool,
     last_disk_check: Option<Instant>,
     journal_warning_shown: bool,
 }
 
 /// Delay after the last keystroke before an unsaved tab is journaled.
 pub const JOURNAL_DELAY: Duration = Duration::from_millis(1000);
-const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+pub const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Workspace {
     /// Start a workspace with one empty tab. Orphaned recovery entries from
@@ -414,6 +436,7 @@ impl Workspace {
                 .filter(|dir| dir.is_dir())
                 .map(markdown::scan_folder)
                 .unwrap_or_default(),
+            folder_scan_needed: false,
             settings,
             last_disk_check: None,
             journal_warning_shown: false,
@@ -524,6 +547,7 @@ impl Workspace {
     /// Call after the UI changed `text` of a tab.
     pub fn text_edited(&mut self, id: u64) {
         if let Some(tab) = self.tab_mut(id) {
+            tab.revision = tab.revision.wrapping_add(1);
             tab.recompute_dirty();
             tab.journal_pending = true;
             tab.last_edit = Some(Instant::now());
@@ -838,7 +862,8 @@ impl Workspace {
                 }
                 self.settings.record_recent(&path);
                 if self.settings.workspace_folder.is_some() {
-                    self.refresh_folder_notes();
+                    self.update_saved_folder_note(&path, id);
+                    self.folder_scan_needed = true;
                 }
                 self.journal_now(id);
                 self.status = format!("Saved {}", path.display());
@@ -1156,8 +1181,18 @@ impl Workspace {
         if let Some(store) = &self.recovery {
             store.delete_orphans(&orphans);
         }
-        self.status =
-            format!("Recovered {restored} unsaved document(s) and reopened {reopened} file(s).");
+        self.status = match (restored, reopened) {
+            (r, 0) => format!(
+                "Recovered {r} unsaved document{}.",
+                if r == 1 { "" } else { "s" }
+            ),
+            (0, o) => format!("Reopened {o} file{}.", if o == 1 { "" } else { "s" }),
+            (r, o) => format!(
+                "Recovered {r} unsaved document{} and reopened {o} file{}.",
+                if r == 1 { "" } else { "s" },
+                if o == 1 { "" } else { "s" }
+            ),
+        };
     }
 
     fn journal_entry(&self, index: usize) -> Option<JournalEntry> {
@@ -1219,9 +1254,16 @@ impl Workspace {
         }
     }
 
-    /// Periodic work: journal tabs idle for [`JOURNAL_DELAY`] and check open
-    /// files for external changes.
-    pub fn tick(&mut self, now: Instant) {
+    pub fn has_pending_journal(&self) -> bool {
+        self.tabs.iter().any(|t| t.journal_pending)
+    }
+
+    pub fn has_disk_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.path.is_some())
+    }
+
+    /// Flush only tabs whose journal debounce has elapsed.
+    pub fn flush_due_journals(&mut self, now: Instant) {
         let due: Vec<u64> = self
             .tabs
             .iter()
@@ -1235,6 +1277,60 @@ impl Workspace {
         for id in due {
             self.journal_now(id);
         }
+    }
+
+    /// Snapshot of saved open tabs eligible for off-thread external-change checks.
+    pub fn disk_check_targets(&self) -> Vec<(u64, PathBuf, DiskSnapshot)> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                if tab.external != ExternalState::InSync {
+                    return None;
+                }
+                let path = tab.path.clone()?;
+                let snapshot = tab.snapshot.clone()?;
+                Some((tab.id, path, snapshot))
+            })
+            .collect()
+    }
+
+    /// Apply results computed off the UI thread by [`document::disk_state`].
+    /// Returns `true` if any tab's external sync state visibly changed.
+    pub fn apply_disk_check_results(
+        &mut self,
+        results: Vec<(u64, DiskState, Option<DiskSnapshot>)>,
+    ) -> bool {
+        let mut changed = false;
+        for (id, state, fresh) in results {
+            let Some(tab) = self.tab_mut(id) else {
+                continue;
+            };
+            if tab.external != ExternalState::InSync {
+                continue;
+            }
+            match state {
+                DiskState::Unchanged => {
+                    if let Some(fresh) = fresh {
+                        tab.snapshot = Some(fresh);
+                    }
+                }
+                DiskState::Changed => {
+                    tab.external = ExternalState::ChangedOnDisk;
+                    changed = true;
+                }
+                DiskState::Missing => {
+                    tab.external = ExternalState::MissingOnDisk;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Periodic work: journal tabs idle for [`JOURNAL_DELAY`] and check open
+    /// files for external changes.
+    pub fn tick(&mut self, now: Instant) {
+        self.flush_due_journals(now);
         if self
             .last_disk_check
             .is_none_or(|at| now.duration_since(at) >= DISK_CHECK_INTERVAL)
@@ -1378,7 +1474,10 @@ impl Workspace {
             self.selection = (0, 0);
             self.text_edited(id);
         }
-        self.status = format!("Replaced {count} occurrence(s).");
+        self.status = format!(
+            "Replaced {count} occurrence{}.",
+            if count == 1 { "" } else { "s" }
+        );
         count
     }
 
@@ -1394,9 +1493,14 @@ impl Workspace {
                 self.selection_request = Some((id, start..start));
                 Ok(())
             }
-            None => Err(format!(
-                "The line number is beyond the total number of lines ({total})."
-            )),
+            None => Err(if line == 0 {
+                format!("Enter a line number between 1 and {total}.")
+            } else {
+                format!(
+                    "Line {line} is beyond the total number of lines ({total} line{}).",
+                    if total == 1 { "" } else { "s" }
+                )
+            }),
         }
     }
 
@@ -1427,15 +1531,18 @@ impl Workspace {
         };
         match legacy::import(&root, &dest) {
             Ok(report) => {
+                let total = report.total();
                 let mut body = format!(
-                    "Copied {} note(s) to {} as plain .md files.\nThe original notebook was not changed.",
-                    report.total(),
+                    "Copied {total} note{} to {} as plain .md files.\nThe original notebook was not changed.",
+                    if total == 1 { "" } else { "s" },
                     dest.display()
                 );
                 if !report.copied_verbatim.is_empty() {
+                    let v = report.copied_verbatim.len();
                     body.push_str(&format!(
-                        "\n\n{} file(s) could not be parsed and were copied byte-for-byte.",
-                        report.copied_verbatim.len()
+                        "\n\n{v} file{} could not be parsed and {} copied byte-for-byte.",
+                        if v == 1 { "" } else { "s" },
+                        if v == 1 { "was" } else { "were" }
                     ));
                 }
                 body.push_str("\n\nUse File > Open to edit the copies.");
@@ -1443,7 +1550,10 @@ impl Workspace {
                     title: "Notebook imported".into(),
                     body,
                 });
-                self.status = format!("Imported {} note(s).", report.total());
+                self.status = format!(
+                    "Imported {total} note{}.",
+                    if total == 1 { "" } else { "s" }
+                );
             }
             Err(error) => self.prompts.push_back(Prompt::Message {
                 title: "Import failed".into(),
@@ -1459,10 +1569,11 @@ impl Workspace {
             Some(folder) => {
                 self.set_workspace_folder(Some(folder.clone()));
                 self.settings.sidebar_open = true;
+                let n = self.folder_notes.len();
                 self.status = format!(
-                    "Opened folder {} ({} text/Markdown files indexed).",
+                    "Opened folder {} ({n} text/Markdown file{} indexed).",
                     folder.display(),
-                    self.folder_notes.len()
+                    if n == 1 { "" } else { "s" }
                 );
             }
             None => self.status = "Open folder cancelled.".into(),
@@ -1475,7 +1586,32 @@ impl Workspace {
             .filter(|dir| dir.is_dir())
             .map(markdown::scan_folder)
             .unwrap_or_default();
+        self.folder_scan_needed = false;
         self.settings.workspace_folder = folder;
+    }
+
+    /// Queue a folder switch whose directory scan runs off the UI thread.
+    pub fn queue_workspace_folder(&mut self, folder: Option<PathBuf>) {
+        self.settings.workspace_folder = folder;
+        self.folder_notes.clear();
+        self.folder_scan_needed = self.settings.workspace_folder.is_some();
+    }
+
+    pub fn take_folder_scan_needed(&mut self) -> Option<PathBuf> {
+        if !self.folder_scan_needed {
+            return None;
+        }
+        self.folder_scan_needed = false;
+        self.settings
+            .workspace_folder
+            .clone()
+            .filter(|dir| dir.is_dir())
+    }
+
+    pub fn apply_folder_scan(&mut self, folder: &Path, notes: Vec<FolderNote>) {
+        if self.settings.workspace_folder.as_deref() == Some(folder) {
+            self.folder_notes = notes;
+        }
     }
 
     pub fn refresh_folder_notes(&mut self) {
@@ -1486,6 +1622,42 @@ impl Workspace {
             .filter(|dir| dir.is_dir())
             .map(markdown::scan_folder)
             .unwrap_or_default();
+        self.folder_scan_needed = false;
+    }
+
+    fn update_saved_folder_note(&mut self, path: &Path, tab_id: u64) {
+        let Some(ref folder) = self.settings.workspace_folder else {
+            return;
+        };
+        if !path.starts_with(folder) {
+            return;
+        }
+        let outgoing_wikilinks = if markdown::is_markdown_path(Some(path)) {
+            self.tab(tab_id)
+                .map(|t| markdown::extract_wikilinks(&t.text))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(existing) = self.folder_notes.iter_mut().find(|n| n.path == path) {
+            existing.outgoing_wikilinks = outgoing_wikilinks;
+        } else if self.folder_notes.len() < markdown::MAX_FOLDER_NOTES {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_name.clone());
+            self.folder_notes.push(FolderNote {
+                path: path.to_path_buf(),
+                stem,
+                file_name,
+                outgoing_wikilinks,
+            });
+            self.folder_notes.sort_by(|a, b| a.path.cmp(&b.path));
+        }
     }
 
     /// Follow a `[[WikiLink]]` target: opens a matching note from the active
@@ -1596,7 +1768,11 @@ impl Workspace {
                 self.activate(id);
             }
         }
-        self.status = format!("Restored {} tab(s) from previous session.", paths.len());
+        let count = paths.len();
+        self.status = format!(
+            "Restored {count} tab{} from previous session.",
+            if count == 1 { "" } else { "s" }
+        );
     }
 }
 
@@ -1615,6 +1791,7 @@ fn apply_loaded(tab: &mut Tab, loaded: document::LoadedFile) {
     tab.contains_nul = loaded.contains_nul;
     tab.mixed_eol = loaded.eol_counts.is_mixed().then_some(loaded.eol_counts);
     tab.external = ExternalState::InSync;
+    tab.revision = tab.revision.wrapping_add(1);
     tab.recompute_dirty();
 }
 
@@ -1622,8 +1799,9 @@ fn load_notice(tab: &Tab) -> String {
     let mut notes = Vec::new();
     if tab.invalid_sequences > 0 {
         notes.push(format!(
-            "{} undecodable byte sequence(s) shown as \u{FFFD}",
-            tab.invalid_sequences
+            "{} undecodable byte sequence{} shown as \u{FFFD}",
+            tab.invalid_sequences,
+            if tab.invalid_sequences == 1 { "" } else { "s" }
         ));
     }
     if tab.contains_nul {

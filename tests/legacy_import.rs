@@ -162,7 +162,7 @@ fn imported_copy_opens_and_saves_without_touching_the_original() {
     match ws.current_prompt() {
         Some(Prompt::Message { title, body }) => {
             assert_eq!(title, "Notebook imported");
-            assert!(body.contains("Copied 4 note(s)"));
+            assert!(body.contains("Copied 4 notes"));
             assert!(body.contains("not changed"));
         }
         other => panic!("expected import report, got {other:?}"),

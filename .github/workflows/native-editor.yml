@@ -64,6 +64,12 @@ jobs:
           python scripts/verify_geometric_identity.py --svg assets/branding/NoteStrike-geometric.svg --png assets/branding/NoteStrike-geometric.png --ico assets/branding/NoteStrike-geometric.ico --original assets/branding/NoteStrike.png --original-sha256 dde191f63eea9486584111d44dc02a8658713f4755fceea56e1bf1b9a15b3881 --exe target/release/notestrike.exe
           python scripts/test_icon_resource_verifier.py
 
+      - name: Capture the real window (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/ci_capture.py target/release/notestrike.exe "$env:RUNNER_TEMP\notestrike-captures"
+
       - name: Capture the real window (Linux, xvfb)
         if: runner.os == 'Linux'
         shell: bash
